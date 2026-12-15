@@ -14,7 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from team.agents import build_agents
 from team.mcp import MCPError, MCPRegistry
 from team.models import ApprovalRequired, PermissionError_, Task, payload_hash
-from team.quality import blocking, check_landing_html, check_tokens, contrast_ratio
+from team.quality import (blocking, check_landing_html, check_tokens,
+                          contrast_ratio, find_placeholders,
+                          sanitize_copy)
 from team.providers import (MockProvider, OpenAICompatibleProvider,
                             TemplateProvider, detect_ollama, get_provider)
 from team.runtime import Orchestrator, RunContext
@@ -25,6 +27,16 @@ from team.workflows import load_fixture, route_goal, run_acceptance, run_goal
 
 class TeamTestCase(unittest.TestCase):
     def setUp(self):
+        # Tests stay offline and deterministic by default. Live
+        # research and the bundled MCP server have dedicated tests
+        # that re-enable them with mocked or local endpoints.
+        self._env = mock.patch.dict(os.environ, {
+            "TEAM_WEB_RESEARCH_DISABLE": "1",
+            "TEAM_MCP_DEFAULT_DISABLE": "1",
+            "TEAM_AGENT_REACH_ENABLE": "0",
+        })
+        self._env.start()
+        self.addCleanup(self._env.stop)
         self.tmp = tempfile.mkdtemp(prefix="ten-agent-test-")
         self.store = Store(self.tmp)
         self.agents = build_agents()
@@ -1040,7 +1052,7 @@ class TestIntegrations(TeamTestCase):
             status = MCPRegistry.from_env().status()
             self.assertFalse(status["configured"])
             self.assertFalse(status["available"])
-            self.assertIn("TEAM_MCP_SERVERS", status["hint"])
+            self.assertIn("TEAM_MCP_DEFAULT_DISABLE", status["hint"])
 
     def test_research_via_mcp_search_filters_linkedin(self):
         with mock.patch.dict(os.environ, self._mcp_env()):
@@ -1090,7 +1102,7 @@ class TestIntegrations(TeamTestCase):
                         "claims": []}))
             self.assertEqual(out["sources"], [])
             self.assertEqual(out["abstentions"], ["unknown topic"])
-            self.assertIn("No live research source", out["research_detail"])
+            self.assertIn("disabled", out["research_detail"])
 
     def test_design_and_landing_quality_checks(self):
         designer = self.agents["designer"]
@@ -1136,6 +1148,84 @@ class TestIntegrations(TeamTestCase):
         self.assertIn("landing_ui_quality", out["failing_checks"])
         self.assertTrue(out["ui_findings"])
 
+    def test_placeholder_copy_never_ships(self):
+        # Arabic and English patterns are detected and cleaned.
+        for raw in ("جرّب [أدخل اسم المنتج هنا] في دقائق",
+                    "Try [Your product name] today",
+                    "TODO: write the headline",
+                    "Lorem ipsum dolor sit amet",
+                    "Insert here your slogan"):
+            self.assertTrue(find_placeholders(raw), raw)
+            self.assertEqual(find_placeholders(sanitize_copy(raw)), [], raw)
+        self.assertEqual(sanitize_copy("جرّب [أدخل اسم المنتج هنا] في دقائق"),
+                         "جرّب منتجنا في دقائق")
+        # Citations are not placeholders.
+        self.assertEqual(find_placeholders("claim [S1] and [S2]"), [])
+
+        # A model that keeps returning placeholders: regeneration runs
+        # once, then the sanitizer cleans the copy before it ships.
+        class PlaceholderProvider:
+            name = "stub"
+            model = "stub-model"
+            source = "stub"
+            is_real = True
+            cost_per_1k_tokens = 0.0
+            calls = 0
+
+            def status(self):
+                return {"mode": "model", "provider": self.name,
+                        "model": self.model, "source": self.source,
+                        "detail": "stub"}
+
+            def complete(self, prompt, system=""):
+                PlaceholderProvider.calls += 1
+                text = json.dumps({
+                    "headline": "جرّب [أدخل اسم المنتج هنا] في دقائق",
+                    "body": "TODO: اكتب وصف [اسم الشركة هنا] هنا",
+                    "cta": "ابدأ",
+                    "benefits": ["ميزة [أدخل الميزة هنا] حقيقية",
+                                 "Lorem ipsum benefit",
+                                 "نتيجة واضحة من أول يوم"],
+                }, ensure_ascii=False)
+                return {"text": text, "provider": self.name,
+                        "model": self.model, "input_tokens": 10,
+                        "output_tokens": 10, "usage_estimated": False}
+
+        ctx = RunContext(self.store, self.store.create_run("g", 200000),
+                         200000, provider=PlaceholderProvider())
+        hands = self.agents["hands"]
+        out = hands.run(ctx, Task(
+            id="build", title="Build", agent="hands",
+            inputs={"goal": "اعمل صفحة هبوط لمنتج تجريبي",
+                    "title": "منتج تجريبي"}))
+        self.assertGreaterEqual(PlaceholderProvider.calls, 2)
+        page = (Path(out["scaffold"]["path"]) / "index.html").read_text(
+            encoding="utf-8")
+        self.assertEqual(find_placeholders(page), [])
+        self.assertNotIn("أدخل", page)
+        self.assertNotIn("TODO", page)
+        self.assertIn("منتجنا", page)
+
+        # Reviewer blocks a page that still contains placeholders.
+        tokens = self.agents["designer"].tokens("calm product")
+        scaffold = hands.scaffold_landing(
+            Path(self.tmp) / "clean", "منتج تجريبي", tokens=tokens)
+        clean_html = (Path(scaffold["path"]) / "index.html").read_text(
+            encoding="utf-8")
+        self.assertEqual(blocking(check_landing_html(clean_html, tokens)), [])
+        dirty_html = clean_html.replace(
+            "</h1>", " [أدخل اسم المنتج هنا]</h1>", 1)
+        findings = check_landing_html(dirty_html, tokens)
+        self.assertTrue(any(f["check"] == "placeholder_copy"
+                            for f in blocking(findings)))
+        out = self.agents["reviewer"].run(self.ctx(), Task(
+            id="review", title="Review", agent="reviewer",
+            inputs={"goal": "landing", "text": "landing",
+                    "checks": {"plan_present": True},
+                    "landing_html": dirty_html, "tokens": tokens}))
+        self.assertEqual(out["decision"], "request_changes")
+        self.assertIn("landing_ui_quality", out["failing_checks"])
+
     def test_admin_integrations_endpoint(self):
         env = {"TEAM_MCP_SERVERS": "", "TEAM_MCP_CONFIG": "",
                "TEAM_AGENT_REACH_ENABLE": "0"}
@@ -1155,7 +1245,7 @@ class TestIntegrations(TeamTestCase):
                 names = {item["name"] for item in data["integrations"]}
                 self.assertTrue(
                     {"model", "mcp", "research", "ffmpeg", "blender",
-                     "hyperframes"} <= names)
+                     "hyperframes", "scene_renderer"} <= names)
                 mcp = next(i for i in data["integrations"]
                            if i["name"] == "mcp")
                 self.assertFalse(mcp["available"])
@@ -1166,6 +1256,223 @@ class TestIntegrations(TeamTestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+class TestDefaultsAndAiFeatures(TeamTestCase):
+    def test_builtin_research_and_default_mcp(self):
+        env = {"TEAM_WEB_RESEARCH_DISABLE": "0",
+               "TEAM_MCP_DEFAULT_DISABLE": "0",
+               "TEAM_MCP_SERVERS": "", "TEAM_MCP_CONFIG": ""}
+        wiki = json.dumps({"query": {"search": [{
+            "title": "Specialty coffee",
+            "snippet": "Specialty coffee scores 80 points or above.",
+            "timestamp": "2026-01-01T00:00:00Z"}]}}).encode()
+        rss = (b'<?xml version="1.0"?><rss version="2.0"><channel>'
+               b'<item><title>Specialty coffee in Egypt</title>'
+               b'<link>https://example.com/coffee</link>'
+               b'<description>Specialty coffee market in Egypt grows.'
+               b'</description></item></channel></rss>')
+
+        class FakeResponse:
+            def __init__(self, body):
+                self.body = body
+
+            def read(self, limit=-1):
+                return self.body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_open(request, timeout=0):
+            url = request.full_url
+            return FakeResponse(wiki if "wikipedia" in url else rss)
+
+        with mock.patch.dict(os.environ, env), \
+                mock.patch("team.websearch.urllib.request.urlopen",
+                           side_effect=fake_open):
+            from team.research import live_research, research_status
+            result = live_research("specialty coffee Egypt")
+            self.assertTrue(result["sources"])
+            self.assertTrue(any("wikipedia" in s["url"]
+                                or "example.com" in s["url"]
+                                for s in result["sources"]))
+            status = MCPRegistry.from_env().status()
+            self.assertTrue(status["available"], status)
+            self.assertEqual(status["servers"][0]["name"], "builtin")
+            self.assertEqual(status["servers"][0]["tool_count"], 2)
+            self.assertTrue(research_status()["available"])
+
+    def test_scene_video_and_ai_pack_and_tier_gate(self):
+        goal = ("ابن حزمة إطلاق كاملة لقهوة دارنا المختصة: بن عربي "
+                "فاخر 250 جرام بسعر 349 جنيه لعشاق القهوة في مصر، "
+                "بحث بمصادر، صفحة هبوط، فيديو عمودي بترجمة، مراجعة")
+        sources = [{
+            "title": "Specialty coffee", "date": "2026-01-01",
+            "url": "https://en.wikipedia.org/wiki/Specialty_coffee",
+            "text": "Specialty coffee scores 80 points or above."}]
+        result = run_goal(self.store, goal,
+                          constraints={"sources": sources,
+                                       "localize_to": "en"},
+                          provider=MockProvider())
+        self.assertEqual(result["status"], "done", result["summary"])
+        contents = {}
+        for art in result["artifacts"]:
+            contents[art["name"]] = self.store.read_artifact(
+                art["id"])["content"]
+        job = json.loads(contents["video_job.json"])
+        if job["available"]:
+            self.assertGreaterEqual(job["scene_count"], 4)
+            self.assertEqual(job["probe"]["width"], 720)
+            self.assertEqual(job["probe"]["height"], 1280)
+            self.assertGreaterEqual(job["probe"]["duration_s"], 10)
+            self.assertIn("built-in scene renderer", job["renderer"])
+        landing = contents["landing/index.html"]
+        for section in ("hero", "benefits", "how", "price", "faq", "cta"):
+            self.assertIn(f'data-section="{section}"', landing)
+        self.assertIn("349", landing)
+        from team.quality import find_placeholders
+        self.assertEqual(find_placeholders(landing), [])
+        pack = json.loads(contents["ai_features.json"])
+        for key in ("intake", "brand_kit", "content_pack",
+                    "marketing_intelligence", "variants", "quality",
+                    "next_actions", "localized_content_pack"):
+            self.assertIn(key, pack)
+        self.assertEqual(
+            len(pack["content_pack"]["calendar_7_days"]), 7)
+        self.assertTrue(pack["marketing_intelligence"]["citations"])
+        self.assertGreaterEqual(pack["quality"]["score"], 70)
+        self.assertIn("brand_and_content_pack.md", contents)
+        # Tier mapping: free locked, silver AI, gold localization.
+        from team.plans import DEFAULT_PLANS, plan_allows
+        by_code = {p["code"]: p for p in DEFAULT_PLANS}
+        self.assertFalse(plan_allows(by_code["free"], "ai_features"))
+        self.assertTrue(plan_allows(by_code["silver"], "ai_features"))
+        self.assertFalse(plan_allows(by_code["silver"], "localization"))
+        self.assertTrue(plan_allows(by_code["gold"], "localization"))
+
+    def test_english_default_interface_strings(self):
+        root = Path(__file__).resolve().parent.parent
+        index = (root / "web" / "index.html").read_text(encoding="utf-8")
+        app = (root / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('<html lang="en" dir="ltr">', index)
+        self.assertIn('localStorage.getItem("ten-agent-lang") || "en"', app)
+        self.assertIn("Darna specialty coffee", app)
+        self.assertIn("Brand kit", app)
+        self.assertIn("Marketing intelligence", app)
+        self.assertIn("Quality score", app)
+        # English chrome in index has no Arabic except the language
+        # toggle and the Arabic localization option, by design.
+        arabic_lines = [line for line in index.splitlines()
+                        if any("\u0600" <= ch <= "\u06ff" for ch in line)]
+        self.assertTrue(all("العربية" in line for line in arabic_lines),
+                        arabic_lines)
+
+class TestElephantGoldfish(TeamTestCase):
+    GOAL = ("Build a launch package for Darna specialty coffee 250g "
+            "at EGP 349 for coffee lovers in Egypt")
+
+    def test_blind_reviewer_receives_only_design_doc(self):
+        # A capturing provider proves isolation: the blind review
+        # prompt contains the document and never the goal or chat.
+        secret_goal = "SECRETGOALXYZ launch the thing for Ahmed only"
+        doc = "# Design brief\n\n## Product\nA concrete product.\n"
+        prompts = []
+
+        class CapturingProvider:
+            is_real = True
+            name = "capture"
+            model = "capture-1"
+            source = "test"
+            cost_per_1k_tokens = 0.0
+
+            def complete(self, prompt, system=""):
+                prompts.append(prompt)
+                return {"text": "none", "model": "capture-1",
+                        "provider": "capture", "input_tokens": 10,
+                        "output_tokens": 2, "usage_estimated": False}
+
+            def status(self):
+                return {"mode": "model", "provider": "capture",
+                        "model": "capture-1", "source": "test",
+                        "detail": ""}
+
+        run_id = self.store.create_run(secret_goal, 200000)
+        ctx = RunContext(self.store, run_id, 200000,
+                         provider=CapturingProvider())
+        task = Task(id="blind_review", title="Blind review",
+                    agent="reviewer",
+                    inputs={"blind_review": True, "blind_round": 1,
+                            "_deps": {"design_brief":
+                                      {"design_brief": doc}}})
+        out = self.agents["reviewer"].run(ctx, task)
+        self.assertEqual(out["input"], "design document only")
+        self.assertTrue(prompts)
+        for prompt in prompts:
+            self.assertIn("A concrete product", prompt)
+            self.assertNotIn("SECRETGOALXYZ", prompt)
+            self.assertNotIn("Ahmed", prompt)
+
+    def test_defective_design_blocks_and_fix_repairs(self):
+        from team.elephant_goldfish import (blind_review,
+                                            build_design_brief,
+                                            fix_design_brief)
+        defective = "# Design brief\n\n## Product\nSomething nice somehow.\n"
+        review = blind_review(defective)
+        self.assertEqual(review["decision"], "block")
+        self.assertGreaterEqual(len(review["defects"]), 5)
+        self.assertTrue(review["unanswered"])
+        fixed = fix_design_brief(defective, review["defects"], self.GOAL)
+        recheck = blind_review(fixed)
+        self.assertEqual(recheck["decision"], "pass", recheck["defects"])
+        good = build_design_brief(self.GOAL, sources=[
+            {"title": "Specialty coffee", "url": "https://example.org"}])
+        self.assertEqual(blind_review(good)["decision"], "pass")
+
+    def test_pipeline_gate_before_build(self):
+        # Full goal run: design brief, blind review, fix, recheck all
+        # happen, makers depend on the recheck, artifacts exist.
+        result = run_goal(
+            self.store, self.GOAL,
+            constraints={"sources": load_fixture("sources.json")},
+            provider=TemplateProvider("test"))
+        self.assertEqual(result["status"], "done", result["summary"])
+        tasks = {t["id"]: t for t in result["summary"]["tasks"]}
+        for tid in ("design_brief", "blind_review", "design_fix",
+                    "blind_recheck", "build"):
+            self.assertIn(tid, tasks)
+            self.assertEqual(tasks[tid]["status"], "done", tasks[tid])
+        self.assertIn("blind_recheck", tasks["build"]["deps"])
+        names = [a["name"] for a in result["artifacts"]]
+        for name in ("design_brief.md", "blind_review.json",
+                     "design_brief_fixed.md",
+                     "blind_review_recheck.json"):
+            self.assertIn(name, names)
+        recheck = tasks["blind_recheck"]["output"]
+        self.assertEqual(recheck["decision"], "pass")
+
+    def test_blocked_gate_stops_makers(self):
+        # A design brief that stays defective after the fix round
+        # blocks the build: maker tasks never run.
+        from team.elephant_goldfish import blind_review
+        ctx = self.ctx()
+        bad_doc = "# Design brief\n\n## Product\n[insert product here]\n"
+        gate_task = Task(
+            id="blind_recheck", title="Blind recheck", agent="reviewer",
+            max_retries=0,
+            inputs={"blind_review": True, "blind_round": 2,
+                    "blind_gate": True,
+                    "_deps": {"design_fix": {"design_brief": bad_doc}}})
+        build_task = Task(id="build", title="Build", agent="hands",
+                          deps=["blind_recheck"],
+                          inputs={"title": "x", "goal": "x"})
+        summary = Orchestrator(ctx, self.agents).execute(
+            [gate_task, build_task])
+        self.assertEqual(gate_task.status, "failed")
+        self.assertEqual(build_task.status, "blocked")
+        self.assertEqual(blind_review(bad_doc)["decision"], "block")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

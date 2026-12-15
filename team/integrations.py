@@ -61,9 +61,24 @@ def integrations_status(probe_mcp: bool = True) -> dict:
          else "unavailable",
          "detail": research["detail"], "hint": research["hint"],
          "detected_only": False, "source": research.get("source", "")},
-        _tool_entry("ffmpeg", "ffmpeg video pipeline", "ffmpeg",
+        _tool_entry("ffmpeg", "Built in scene renderer (ffmpeg)",
+                    "ffmpeg",
                     "Install ffmpeg and restart the server from a fresh "
                     "shell so PATH is current."),
+        {"name": "scene_renderer",
+         "label": "Built in scene renderer",
+         "available": shutil.which("ffmpeg") is not None,
+         "status": "available" if shutil.which("ffmpeg")
+         else "unavailable",
+         "detail": "Multi scene vertical video rendered locally with "
+                   "ffmpeg: designed frames, transitions, burned "
+                   "captions. This is not Hyperframes."
+                   if shutil.which("ffmpeg") else
+                   "ffmpeg is not installed, so the built in scene "
+                   "renderer cannot run.",
+         "hint": "" if shutil.which("ffmpeg") else
+         "Install ffmpeg and restart from a fresh shell.",
+         "detected_only": False},
         _tool_entry("blender", "Blender 3D render", "blender",
                     "Install Blender to render the generated 3D scene. "
                     "Without it the script and manifest are still produced."),

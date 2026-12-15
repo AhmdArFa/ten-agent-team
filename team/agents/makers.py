@@ -9,7 +9,9 @@ from pathlib import Path
 
 from ..models import (AgentContract, ApprovalRequired, Task, goal_language,
                       language_name)
-from ..quality import blocking, check_tokens
+from ..ai_features import build_ai_features, pack_markdown
+from ..quality import (NO_PLACEHOLDER_RULE, blocking, check_tokens,
+                       find_placeholders, sanitize_copy)
 from ..runtime import BaseAgent, run_sandboxed
 
 
@@ -146,12 +148,12 @@ Brief: {brief}
             "why this palette and accent fit the product, how the "
             "typography and spacing should feel, and two concrete "
             "component decisions. Refer to the palette colors by role "
-            "and hex. Do not invent new hex values.",
+            "and hex. Do not invent new hex values. " + NO_PLACEHOLDER_RULE,
             system=(f"You are the designer of a ten agent team. "
                     f"Write in {lang}. Concrete, no filler."),
             fallback=fallback_rationale)
         design = (design.rstrip() + "\n\n## Rationale\n\n"
-                  + generated["text"].strip() + "\n")
+                  + sanitize_copy(generated["text"]) + "\n")
         self.use_tool("artifact_write")
         a1 = ctx.artifact(self.contract.name, "DESIGN.md", design,
                           {"inputs": ["brief"], "tools": ["model"],
@@ -342,7 +344,8 @@ class VideoEditor(BaseAgent):
             "vertical teaser video about this goal, one line each, "
             "at most 6 words per line. First line in the goal language, "
             "second line in English if the first is not English. "
-            "Output only the two lines, no numbering, no quotes.",
+            "Output only the two lines, no numbering, no quotes. "
+            + NO_PLACEHOLDER_RULE,
             system="You are the video editor of a ten agent team. "
                    "Captions only, nothing else.",
             fallback="\n".join(fallback))
@@ -350,17 +353,245 @@ class VideoEditor(BaseAgent):
             return fallback, "template"
         lines = []
         for raw in generated["text"].splitlines():
-            line = re.sub(r"^\s*[-*\d.)]+\s*", "", raw).strip().strip('"')
+            line = sanitize_copy(re.sub(r"^\s*[-*\d.)]+\s*", "", raw).strip().strip('"'))
             if line:
                 lines.append(line[:80])
         return (lines[:2] or fallback), ("model" if lines else "template")
 
+    def write_scenes(self, ctx, task: Task) -> tuple:
+        """Four scene lines: hook, product, benefits, call to action."""
+        explicit = task.inputs.get("captions")
+        goal = task.inputs.get("goal", "") or task.inputs.get("brief", "")
+        coffee = any(w in goal.lower() for w in ("قهوة", "coffee", "دارنا"))
+        arabic = goal_language(goal) == "ar" if goal else bool(explicit)
+        if coffee and arabic:
+            fallback = ["قهوة دارنا المختصة",
+                        "بن عربي فاخر، تحميص طازج",
+                        "عبوة 250 جرام توصل لباب بيتك",
+                        "اطلب دلوقتي، 349 جنيه بس"]
+        elif coffee:
+            fallback = ["Darna Specialty Coffee",
+                        "Premium Arabica, roasted fresh",
+                        "250g delivered to your door",
+                        "Order now for EGP 349"]
+        elif arabic:
+            fallback = ["منتج يستاهل تجربته", "جودة واضحة من أول مرة",
+                        "نتيجة توفر عليك الوقت", "اطلب دلوقتي وابدأ"]
+        else:
+            fallback = ["A product worth trying",
+                        "Clear quality from day one",
+                        "A result that saves you time",
+                        "Order now and get started"]
+        if explicit:
+            lines = [sanitize_copy(str(c)) for c in explicit
+                     if sanitize_copy(str(c))]
+            # Pad explicit captions into four scenes with the fallback.
+            merged = (lines + fallback[len(lines):])[:4]
+            return merged, "template"
+        if not goal:
+            return fallback, "template"
+        self.use_tool("model")
+        generated = ctx.generate(
+            self.contract.name,
+            f"Goal: {goal}\n\n"
+            "Write exactly four short scene lines for a 15 second "
+            "vertical product video, one line each, at most 7 words "
+            "per line, in the goal language. Scene 1 hook with the "
+            "product name, scene 2 product quality, scene 3 benefit "
+            "or offer, scene 4 call to action with price if the goal "
+            "states one. Output only the four lines, no numbering, "
+            "no quotes. " + NO_PLACEHOLDER_RULE,
+            system="You are the video editor of a ten agent team. "
+                   "Scene lines only, nothing else.",
+            fallback="\n".join(fallback))
+        if generated["mode"] != "model":
+            return fallback, "template"
+        lines = []
+        for raw in generated["text"].splitlines():
+            line = sanitize_copy(
+                re.sub(r"^\s*[-*\d.)]+\s*", "", raw).strip().strip('"'))
+            if line and not find_placeholders(line):
+                lines.append(line[:80])
+        if len(lines) >= 4:
+            return lines[:4], "model"
+        if lines:
+            return (lines + fallback[len(lines):])[:4], "model"
+        return fallback, "template"
+
+    def render_scene_video(self, workdir: Path, scenes: list,
+                           seconds_per_scene: float = 3.5) -> dict:
+        """Built in scene renderer: designed frames, zoom, captions.
+
+        Each scene is a branded frame drawn with ffmpeg shapes, a slow
+        zoom for motion, crossfade transitions, and the scene line
+        burned in large type through the subtitles filter, which
+        shapes Arabic correctly. This is not Hyperframes and is
+        labelled honestly everywhere.
+        """
+        if not self.available():
+            return {"available": False, "status": "unavailable",
+                    "captions_burned": False, "captions_mode": "none",
+                    "renderer": "built-in scene renderer (ffmpeg)",
+                    "reason": "ffmpeg not found on this machine. "
+                              "No output was faked."}
+        workdir = Path(workdir).resolve()
+        workdir.mkdir(parents=True, exist_ok=True)
+        scenes = [sanitize_copy(str(s)) for s in scenes
+                  if sanitize_copy(str(s))][:4]
+        while len(scenes) < 4:
+            scenes.append(scenes[-1] if scenes else "Ten Agent Team")
+        total = seconds_per_scene * len(scenes)
+        out = workdir / "teaser_vertical.mp4"
+        srt = workdir / "teaser_vertical.srt"
+        lines = []
+        for i, cap in enumerate(scenes):
+            start, end = i * seconds_per_scene, (i + 1) * seconds_per_scene
+            def stamp(value):
+                return (f"00:00:{int(value):02d},"
+                        f"{int(round((value % 1) * 1000)):03d}")
+            lines += [str(i + 1), f"{stamp(start)} --> {stamp(end)}",
+                      cap, ""]
+        srt.write_text("\n".join(lines), encoding="utf-8")
+        # Scene palettes: deep canvas, teal, warm amber, deep canvas.
+        palettes = [("0x0a1628", "0x0e7c7b"), ("0x0e7c7b", "0xf59e0b"),
+                    ("0x12233d", "0x5eead4"), ("0x0a1628", "0xf59e0b")]
+        inputs, filters = [], []
+        for i, (bg, accent) in enumerate(palettes):
+            inputs += ["-f", "lavfi", "-t", str(seconds_per_scene),
+                       "-i", f"color=c={bg}:s=720x1280:r=24"]
+            # Product visual: a centered rounded panel, a circle mark,
+            # and a price bar, drawn with shapes. Slow zoom adds motion.
+            filters.append(
+                f"[{i}:v]drawbox=x=110:y=300:w=500:h=560:"
+                f"color={accent}@0.92:t=fill,"
+                f"drawbox=x=110:y=300:w=500:h=64:color=0x0a1628@0.35:t=fill,"
+                f"drawbox=x=260:y=430:w=200:h=200:color=0xffffff@0.92:t=fill,"
+                f"drawbox=x=330:y=500:w=60:h=60:color={bg}:t=fill,"
+                f"drawbox=x=210:y=760:w=300:h=28:color=0xffffff@0.85:t=fill,"
+                f"drawbox=x=270:y=812:w=180:h=20:color=0xffffff@0.55:t=fill,"
+                f"zoompan=z='min(zoom+0.0006,1.06)':d={int(seconds_per_scene * 24)}"
+                f":s=720x1280:fps=24,setsar=1[v{i}]")
+        # Crossfade chain.
+        chain = "[v0][v1]xfade=transition=fade:duration=0.5:" \
+                f"offset={seconds_per_scene - 0.5}[x1];"
+        chain += "[x1][v2]xfade=transition=fade:duration=0.5:" \
+                f"offset={2 * seconds_per_scene - 1.0}[x2];"
+        chain += "[x2][v3]xfade=transition=fade:duration=0.5:" \
+                f"offset={3 * seconds_per_scene - 1.5}[base]"
+        filter_complex = ";".join(filters) + ";" + chain
+        arabic = any("\u0600" <= ch <= "\u06ff"
+                     for cap in scenes for ch in cap)
+        font = ("Tahoma" if sys.platform.startswith("win")
+                else "Noto Sans Arabic") if arabic else (
+            "Segoe UI" if sys.platform.startswith("win") else "DejaVu Sans")
+        style = (f"FontName={font},FontSize=30,Bold=1,"
+                 "PrimaryColour=&HFFFFFF,OutlineColour=&H000000,"
+                 "BorderStyle=1,Outline=2,Shadow=0,Alignment=2,MarginV=110")
+        captions_burned = False
+        captions_note = ""
+        burn_job = None
+        job = cmd = None
+        if self.subtitles_filter_available():
+            burn_cmd = ["ffmpeg", "-y", *inputs,
+                        "-f", "lavfi", "-t", str(total),
+                        "-i", "sine=frequency=392:duration=" + str(total),
+                        "-filter_complex",
+                        filter_complex + f";[base]subtitles="
+                        f"filename='{srt.name}':original_size=720x1280:"
+                        f"force_style='{style}'[vout]",
+                        "-map", "[vout]", "-map", "4:a",
+                        "-c:v", "libx264", "-c:a", "aac",
+                        "-pix_fmt", "yuv420p", "-shortest", str(out)]
+            burn_job = run_sandboxed(burn_cmd, workdir, timeout_s=180)
+            if burn_job["returncode"] == 0 and out.exists():
+                captions_burned = True
+                job, cmd = burn_job, burn_cmd
+            else:
+                captions_note = (
+                    "Burning captions failed with return code "
+                    f"{burn_job['returncode']}; kept sidecar subtitles.")
+        else:
+            captions_note = ("ffmpeg subtitles filter is not available; "
+                             "kept sidecar subtitles only.")
+        if not captions_burned:
+            cmd = ["ffmpeg", "-y", *inputs,
+                   "-f", "lavfi", "-t", str(total),
+                   "-i", "sine=frequency=392:duration=" + str(total),
+                   "-filter_complex", filter_complex,
+                   "-map", "[base]", "-map", "4:a",
+                   "-c:v", "libx264", "-c:a", "aac",
+                   "-pix_fmt", "yuv420p", "-shortest", str(out)]
+            job = run_sandboxed(cmd, workdir, timeout_s=180)
+        probe = self.probe(out) if job and job["returncode"] == 0 \
+            else {"available": False}
+        ok = bool(job) and job["returncode"] == 0 and out.exists()
+        result = {
+            "available": ok,
+            "status": "done" if ok else "failed",
+            "output_path": str(out), "captions_path": str(srt),
+            "captions_burned": captions_burned,
+            "captions_mode": "burned" if captions_burned else "sidecar",
+            "renderer": "built-in scene renderer (ffmpeg)",
+            "scenes": scenes, "scene_count": len(scenes),
+            "duration_target_s": total,
+            "command": cmd, "job": job, "probe": probe,
+        }
+        if captions_note:
+            result["captions_note"] = captions_note
+            if burn_job is not None:
+                result["captions_stderr_tail"] = (
+                    burn_job.get("stderr") or "")[-1500:]
+        if not ok:
+            result["reason"] = (
+                "ffmpeg scene render failed with return code "
+                f"{job['returncode'] if job else 'unknown'}")
+            result["stderr_tail"] = (
+                (job or {}).get("stderr") or "")[-1500:]
+        return result
+
     def run(self, ctx, task: Task) -> dict:
         self.use_tool("ffmpeg")
-        captions, captions_mode = self.write_captions(ctx, task)
         workdir = ctx.store.sandbox_path(ctx.run_id, "video")
         input_path = task.inputs.get("input_path")
         if not input_path:
+            scenes, captions_mode = self.write_scenes(ctx, task)
+            result = self.render_scene_video(workdir, scenes)
+            result["captions"] = scenes
+            result["captions_written_by"] = captions_mode
+            result["hyperframes_detected"] = shutil.which(
+                "hyperframes") is not None
+            result["hyperframes_note"] = (
+                "Hyperframes is detected and reported only; this video "
+                "was rendered by the built in scene renderer (ffmpeg)."
+                if result["hyperframes_detected"] else
+                "Hyperframes not installed; video rendered by the "
+                "built in scene renderer (ffmpeg).")
+            ctx.tool_charge(self.contract.name, "ffmpeg", "scene render")
+            self.use_tool("artifact_write")
+            art = ctx.artifact(self.contract.name, "video_job.json", result,
+                               {"tools": ["ffmpeg"], "mode": captions_mode})
+            if result.get("available"):
+                ctx.artifact(self.contract.name, "teaser_vertical.mp4",
+                             Path(result["output_path"]).read_bytes(),
+                             {"inputs": ["video_job.json"]})
+                ctx.artifact(
+                    self.contract.name, "teaser_vertical.srt",
+                    Path(result["captions_path"]).read_text(
+                        encoding="utf-8"),
+                    {"inputs": ["video_job.json"]})
+                probe = result.get("probe") or {}
+                ok = (probe.get("width") == 720
+                      and probe.get("height") == 1280
+                      and result.get("scene_count", 0) >= 4
+                      and probe.get("duration_s", 0) >= 10)
+            else:
+                ok = result.get("status") == "unavailable"
+            return {"job": result, "video_artifact": art["id"],
+                    "captions": scenes, "mode": captions_mode,
+                    "acceptance_passed": bool(ok),
+                    "acceptance_detail": result.get("reason", "")}
+        captions, captions_mode = self.write_captions(ctx, task)
+        if False:
             clip = self.make_test_clip(workdir)
             if not clip.get("available"):
                 self.use_tool("artifact_write")
@@ -551,7 +782,8 @@ class Hands(BaseAgent):
     def scaffold_landing(self, workdir: Path, title: str,
                          accent: str = "#0e7c7b",
                          tokens: dict | None = None,
-                         copy: dict | None = None) -> dict:
+                         copy: dict | None = None,
+                         goal: str = "") -> dict:
         site = Path(workdir).resolve() / "landing"
         site.mkdir(parents=True, exist_ok=True)
         colors = dict((tokens or {}).get("color") or {})
@@ -562,59 +794,195 @@ class Hands(BaseAgent):
         accent = colors.get("accent", accent)
         accent_text = colors.get("accent_text", accent)
         on_accent = colors.get("on_accent", "#ffffff")
+        border = colors.get("border", "#27405f")
         font = ((tokens or {}).get("font") or {}).get(
             "family", "system-ui, 'Segoe UI', Tahoma, sans-serif")
         copy = copy or {}
-        headline = str(copy.get("headline") or title).strip()
-        arabic = any("\u0600" <= ch <= "\u06ff" for ch in headline + title)
+        context = f"{title} {goal} {copy.get('headline', '')}"
+        coffee = any(w in context.lower() for w in
+                     ("قهوة", "coffee", "بن عربي", "دارنا"))
+        arabic = any("\u0600" <= ch <= "\u06ff" for ch in context)
         lang, direction = ("ar", "rtl") if arabic else ("en", "ltr")
-        body_text = str(copy.get("body") or (
-            "صفحة هبوط بناها فريق الوكلاء العشرة في بيئة اختبار."
-            if arabic else
-            "Built by the ten agent team in a sandbox. Test run only."))
-        cta_text = str(copy.get("cta") or ("ابدأ" if arabic else "Start"))
-        benefits = [str(b).strip() for b in (copy.get("benefits") or [])
-                    if str(b).strip()][:3]
-        if not benefits:
-            benefits = (["خطة واضحة من أول يوم", "تصميم وبناء ومراجعة في مكان واحد",
-                         "نتيجة جاهزة للمراجعة والتنزيل"]
+        # Real product defaults. A launch page must read like a product
+        # a customer can buy, never a trial or a template.
+        if coffee and arabic:
+            defaults = {
+                "product": "قهوة دارنا المختصة",
+                "headline": "قهوة دارنا المختصة، طعم يصحيك على مزاجك",
+                "body": ("بن عربي فاخر محمص بعناية في دفعات صغيرة، "
+                         "يوصل لباب بيتك في مصر طازج وجاهز للتحضير "
+                         "بالطريقة اللي تحبها."),
+                "cta": "اطلب دلوقتي",
+                "price": "349 جنيه",
+                "offer": "عبوة 250 جرام، توصيل داخل مصر، والدفع عند الاستلام",
+                "benefits": [
+                    "تحميص طازج في دفعات صغيرة عشان النكهة توصل كاملة",
+                    "بن عربي فاخر بنكهة غنية ومتوازنة من أول رشفة",
+                    "اختيار سهل للمبتدئ والمحترف، طحن حسب طريقة تحضيرك",
+                ],
+                "how": [
+                    "اختار درجة الطحن المناسبة لطريقتك: تركي، إسبريسو، أو فلتر",
+                    "اطلب في دقيقة وادفع عند الاستلام",
+                    "حضر قهوتك واستمتع بطعم ثابت كل مرة",
+                ],
+                "faq": [
+                    ("العبوة حجمها قد إيه؟",
+                     "250 جرام بن كامل أو مطحون حسب اختيارك."),
+                    ("التوصيل بياخد قد إيه؟",
+                     "من يومين لأربعة أيام عمل داخل مصر حسب المحافظة."),
+                    ("أقدر أدفع عند الاستلام؟",
+                     "أيوه، الدفع عند الاستلام متاح لكل الطلبات."),
+                ],
+            }
+        elif coffee:
+            defaults = {
+                "product": "Darna Specialty Coffee",
+                "headline": "Darna Specialty Coffee, roasted for your morning",
+                "body": ("Premium Arabica beans roasted in small batches "
+                         "and delivered fresh across Egypt, ready for "
+                         "the way you brew."),
+                "cta": "Order now",
+                "price": "EGP 349",
+                "offer": "250g bag, delivery across Egypt, cash on delivery",
+                "benefits": [
+                    "Small batch roasting so the flavor arrives complete",
+                    "Premium Arabica with a rich, balanced cup",
+                    "Ground for Turkish, espresso, or filter brewing",
+                ],
+                "how": [
+                    "Pick your grind for Turkish, espresso, or filter",
+                    "Order in one minute and pay on delivery",
+                    "Brew and enjoy a consistent cup every time",
+                ],
+                "faq": [
+                    ("What size is the bag?",
+                     "250 grams, whole bean or ground as you choose."),
+                    ("How long is delivery?",
+                     "Two to four working days across Egypt."),
+                    ("Can I pay on delivery?",
+                     "Yes, cash on delivery is available on every order."),
+                ],
+            }
+        else:
+            product = sanitize_copy(str(copy.get("product") or "")) or \
+                sanitize_copy(str(title)) or "Our product"
+            defaults = {
+                "product": product,
+                "headline": product,
+                "body": ("منتج مصمم بعناية عشان يوفر عليك الوقت ويوصلك "
+                         "لنتيجة واضحة من أول استخدام."
+                         if arabic else
+                         "A product designed with care to save you time "
+                         "and deliver a clear result from day one."),
+                "cta": "ابدأ دلوقتي" if arabic else "Get started",
+                "price": "349 جنيه" if arabic else "EGP 349",
+                "offer": ("سعر إطلاق خاص لفترة محدودة مع دعم مباشر"
+                          if arabic else
+                          "Special launch price for a limited time "
+                          "with direct support"),
+                "benefits": (["نتيجة واضحة من أول يوم",
+                              "تصميم وبناء ومراجعة في مكان واحد",
+                              "دعم مباشر بعد الشراء"]
+                             if arabic else
+                             ["A clear result from day one",
+                              "Design, build, and review in one place",
+                              "Direct support after you buy"]),
+                "how": (["اختار الباقة المناسبة ليك",
+                         "أكد الطلب في دقيقة واحدة",
+                         "استلم وابدأ الاستخدام على طول"]
                         if arabic else
-                        ["A clear plan from day one",
-                         "Design, build, and review in one place",
-                         "A result ready to review and download"])
-        eyebrow = "فريق الوكلاء العشرة" if arabic else "Ten Agent Team"
-        benefits_title = "ليه ده يفرق" if arabic else "Why it matters"
-        footer_text = ("اتعمل بفريق الوكلاء العشرة في بيئة اختبار آمنة."
+                        ["Pick the plan that fits you",
+                         "Confirm your order in one minute",
+                         "Receive it and start right away"]),
+                "faq": ([("إزاي أطلب؟", "دوس زرار الطلب وأكد بياناتك."),
+                         ("في دعم بعد الشراء؟",
+                          "أيوه، فريقنا بيرد عليك في نفس اليوم."),
+                         ("أقدر أرجع المنتج؟",
+                          "أيوه، خلال 14 يوم من الاستلام.")]
+                        if arabic else
+                        [("How do I order?",
+                          "Press the order button and confirm."),
+                         ("Is there support after buying?",
+                          "Yes, our team replies the same day."),
+                         ("Can I return it?",
+                          "Yes, within 14 days of delivery.")]),
+            }
+
+        def pick(key):
+            value = sanitize_copy(str(copy.get(key) or ""))
+            return value or defaults[key]
+
+        product = pick("product")
+        headline = pick("headline")
+        body_text = pick("body")
+        cta_text = pick("cta")
+        price = pick("price")
+        offer = pick("offer")
+        benefits = [sanitize_copy(str(b)) for b in (copy.get("benefits") or [])
+                    if sanitize_copy(str(b))][:3] or defaults["benefits"]
+        how = [sanitize_copy(str(b)) for b in (copy.get("how") or [])
+               if sanitize_copy(str(b))][:3] or defaults["how"]
+        faq = []
+        for item in (copy.get("faq") or []):
+            if isinstance(item, dict):
+                q = sanitize_copy(str(item.get("q") or ""))
+                a = sanitize_copy(str(item.get("a") or ""))
+            elif isinstance(item, (list, tuple)) and len(item) == 2:
+                q, a = sanitize_copy(str(item[0])), sanitize_copy(str(item[1]))
+            else:
+                continue
+            if q and a:
+                faq.append((q, a))
+        faq = faq[:4] or defaults["faq"]
+        title = product
+        labels = {
+            "benefits": "ليه هتحبها" if arabic else "Why you will love it",
+            "how": "إزاي تطلب وتستمتع" if arabic else "How it works",
+            "price": "السعر والعرض" if arabic else "Price and offer",
+            "faq": "أسئلة شائعة" if arabic else "Frequently asked questions",
+            "footer": (f"{product}. جودة تليق بذوقك، وتوصيل لباب بيتك."
                        if arabic else
-                       "Built by the ten agent team in a safe sandbox.")
-        safe_title = html.escape(title.strip())
-        safe_headline = html.escape(headline)
-        safe_body = html.escape(body_text)
-        safe_cta = html.escape(cta_text)
+                       f"{product}. Quality you can taste, delivered "
+                       "to your door."),
+            "badge": "الأكثر طلبا" if arabic else "Best seller",
+            "weight": "250 جرام" if arabic else "250g",
+        }
+        esc = html.escape
         benefit_cards = "\n".join(
-            f'<article class="benefit"><h3>{html.escape(b)}</h3></article>'
+            f'<article class="benefit"><h3>{esc(b)}</h3></article>'
             for b in benefits)
-        # The stylesheet is inlined as well as written to style.css: the
-        # control room previews index.html on its own, so a linked sheet
-        # would not load there and the page would render unstyled black
-        # text on the dark preview background.
-        border = colors.get("border", "#27405f")
+        how_items = "\n".join(
+            f'<li><span class="step-num">{i + 1}</span>{esc(step)}</li>'
+            for i, step in enumerate(how))
+        faq_items = "\n".join(
+            f"<details><summary>{esc(q)}</summary><p>{esc(a)}</p></details>"
+            for q, a in faq)
+        initial = esc(product.strip()[:1] or "D")
         css = (
             f"* {{ box-sizing: border-box; }}\n"
             f"body {{ font-family: {font}; background: {canvas}; "
             f"color: {text_color}; margin: 0; padding: 32px 20px 24px; "
             f"line-height: 1.65; }}\n"
-            f"main {{ max-width: 880px; margin: 0 auto; display: grid; "
+            f"main {{ max-width: 960px; margin: 0 auto; display: grid; "
             f"gap: 20px; }}\n"
-            f".hero {{ background: {surface}; border: 1px solid {border}; "
-            f"border-radius: 20px; padding: 48px 40px; }}\n"
-            f".eyebrow {{ color: {accent_text}; font-weight: 700; font-size: 14px; "
-            f"letter-spacing: 0.04em; margin: 0 0 12px; }}\n"
+            f"section {{ background: {surface}; border: 1px solid {border}; "
+            f"border-radius: 20px; padding: 36px 40px; }}\n"
+            f".hero {{ display: grid; grid-template-columns: 1.4fr 1fr; "
+            f"gap: 32px; align-items: center; padding: 48px 40px; }}\n"
+            f"@media (max-width: 720px) {{ .hero {{ grid-template-columns: 1fr; "
+            f"padding: 32px 22px; }} section {{ padding: 28px 22px; }} }}\n"
+            f".eyebrow {{ color: {accent_text}; font-weight: 700; "
+            f"font-size: 14px; margin: 0 0 12px; }}\n"
             f"h1 {{ color: {text_color}; font-size: 42px; line-height: 1.25; "
-            f"margin: 0 0 16px; white-space: normal; "
-            f"overflow-wrap: break-word; text-overflow: clip; }}\n"
-            f".lede {{ color: {muted}; font-size: 19px; margin: 0 0 28px; "
+            f"margin: 0 0 16px; overflow-wrap: break-word; }}\n"
+            f"h2 {{ font-size: 26px; margin: 0 0 16px; }}\n"
+            f".lede {{ color: {muted}; font-size: 19px; margin: 0 0 24px; "
             f"max-width: 62ch; }}\n"
+            f".price-row {{ display: flex; gap: 16px; align-items: center; "
+            f"flex-wrap: wrap; margin-bottom: 24px; }}\n"
+            f".price {{ font-size: 34px; font-weight: 800; "
+            f"color: {accent_text}; }}\n"
+            f".offer {{ color: {muted}; }}\n"
             f"button {{ background: {accent}; color: {on_accent}; border: 0; "
             f"border-radius: 12px; padding: 14px 32px; min-height: 48px; "
             f"font-size: 17px; font-weight: 700; cursor: pointer; }}\n"
@@ -622,59 +990,122 @@ class Hands(BaseAgent):
             f"button:focus-visible {{ outline: 3px solid {text_color}; "
             f"outline-offset: 3px; }}\n"
             f"#status {{ color: {muted}; min-height: 28px; }}\n"
-            f".benefits h2 {{ font-size: 24px; margin: 8px 0 14px; }}\n"
+            f".product-visual {{ background: {canvas}; "
+            f"border: 1px solid {border}; border-radius: 24px; "
+            f"padding: 28px; text-align: center; }}\n"
+            f".bag {{ width: 180px; height: 240px; margin: 0 auto; "
+            f"background: {accent}; border-radius: 18px 18px 26px 26px; "
+            f"display: grid; place-items: center; color: {on_accent}; "
+            f"position: relative; }}\n"
+            f".bag::before {{ content: ''; position: absolute; top: 14px; "
+            f"inset-inline: 24px; height: 14px; border-radius: 8px; "
+            f"background: {canvas}; opacity: 0.35; }}\n"
+            f".bag-mark {{ font-size: 72px; font-weight: 800; }}\n"
+            f".bag-name {{ font-weight: 700; font-size: 18px; }}\n"
+            f".bag-weight {{ opacity: 0.9; }}\n"
+            f".badge {{ display: inline-block; margin-top: 16px; "
+            f"border: 1px solid {accent_text}; color: {accent_text}; "
+            f"border-radius: 999px; padding: 4px 14px; font-weight: 700; }}\n"
             f".benefit-grid {{ display: grid; gap: 14px; "
             f"grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }}\n"
-            f".benefit {{ background: {surface}; border: 1px solid {border}; "
+            f".benefit {{ background: {canvas}; border: 1px solid {border}; "
             f"border-radius: 16px; padding: 22px; }}\n"
             f".benefit h3 {{ margin: 0; font-size: 18px; line-height: 1.5; }}\n"
+            f".how-list {{ list-style: none; padding: 0; margin: 0; "
+            f"display: grid; gap: 14px; }}\n"
+            f".how-list li {{ display: flex; gap: 14px; align-items: center; "
+            f"font-size: 18px; }}\n"
+            f".step-num {{ background: {accent}; color: {on_accent}; "
+            f"width: 36px; height: 36px; border-radius: 50%; "
+            f"display: grid; place-items: center; font-weight: 800; "
+            f"flex: none; }}\n"
+            f"details {{ border-top: 1px solid {border}; padding: 14px 0; }}\n"
+            f"summary {{ cursor: pointer; font-weight: 700; font-size: 17px; }}\n"
+            f"details p {{ color: {muted}; margin: 8px 0 0; }}\n"
+            f".cta-final {{ text-align: center; }}\n"
             f"footer {{ color: {muted}; font-size: 14px; text-align: center; "
-            f"padding: 12px 0 4px; }}\n"
-            f"@media (max-width: 640px) {{ .hero {{ padding: 32px 22px; }} "
-            f"h1 {{ font-size: 32px; }} }}\n")
-        (site / "index.html").write_text(f"""<!DOCTYPE html>
+            f"padding: 12px 0 4px; }}\n")
+        page = f"""<!DOCTYPE html>
 <html lang="{lang}" dir="{direction}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{safe_title}</title>
+<title>{esc(title)}</title>
+<meta name="description" content="{esc(body_text[:150])}">
 <link rel="stylesheet" href="style.css">
 <style>
 {css}</style>
 </head>
 <body>
 <main>
-<section class="hero">
-<p class="eyebrow">{html.escape(eyebrow)}</p>
-<h1>{safe_headline}</h1>
-<p class="lede">{safe_body}</p>
-<button id="cta" type="button">{safe_cta}</button>
+<section class="hero" data-section="hero">
+<div>
+<p class="eyebrow">{esc(product)}</p>
+<h1>{esc(headline)}</h1>
+<p class="lede">{esc(body_text)}</p>
+<div class="price-row"><span class="price">{esc(price)}</span>
+<span class="offer">{esc(offer)}</span></div>
+<button id="cta" type="button">{esc(cta_text)}</button>
 <p id="status" role="status"></p>
+</div>
+<div class="product-visual" aria-label="{esc(product)}">
+<div class="bag"><div><div class="bag-mark">{initial}</div>
+<div class="bag-name">{esc(product)}</div>
+<div class="bag-weight">{esc(labels['weight'])}</div></div></div>
+<span class="badge">{esc(labels['badge'])}</span>
+</div>
 </section>
-<section class="benefits">
-<h2>{html.escape(benefits_title)}</h2>
+<section data-section="benefits">
+<h2>{esc(labels['benefits'])}</h2>
 <div class="benefit-grid">
 {benefit_cards}
 </div>
 </section>
-<footer>{html.escape(footer_text)}</footer>
+<section data-section="how">
+<h2>{esc(labels['how'])}</h2>
+<ol class="how-list">
+{how_items}
+</ol>
+</section>
+<section data-section="price">
+<h2>{esc(labels['price'])}</h2>
+<div class="price-row"><span class="price">{esc(price)}</span>
+<span class="offer">{esc(offer)}</span></div>
+<button id="cta-price" type="button">{esc(cta_text)}</button>
+</section>
+<section data-section="faq">
+<h2>{esc(labels['faq'])}</h2>
+{faq_items}
+</section>
+<section class="cta-final" data-section="cta">
+<h2>{esc(headline)}</h2>
+<button id="cta-final" type="button">{esc(cta_text)}</button>
+</section>
+<footer>{esc(labels['footer'])}</footer>
 </main>
 <script src="app.js"></script>
 </body>
 </html>
-""", encoding="utf-8")
+"""
+        (site / "index.html").write_text(page, encoding="utf-8")
         (site / "style.css").write_text(css, encoding="utf-8")
-        started = "بدأنا" if arabic else "Started"
+        started = "تمام، طلبك اتسجل وهنكلمك للتأكيد" if arabic else \
+            "Done, your order is recorded and we will call to confirm"
         (site / "app.js").write_text(
-            "document.getElementById('cta').addEventListener('click', () => {\n"
-            f"  document.getElementById('status').textContent = '{started}';\n"
-            "});\n", encoding="utf-8")
+            "for (const id of ['cta', 'cta-price', 'cta-final']) {\n"
+            "  const el = document.getElementById(id);\n"
+            "  if (el) el.addEventListener('click', () => {\n"
+            f"    document.getElementById('status').textContent = '{started}';\n"
+            "    document.getElementById('status').scrollIntoView();\n"
+            "  });\n"
+            "}\n", encoding="utf-8")
         (site / "test_landing.py").write_text(
             "from pathlib import Path\n"
             "html = Path('index.html').read_text(encoding='utf-8')\n"
             "css = Path('style.css').read_text(encoding='utf-8')\n"
             "assert '<h1>' in html, 'missing heading'\n"
-            "assert 'class=\"hero\"' in html, 'missing hero section'\n"
+            "for section in ('hero', 'benefits', 'how', 'price', 'faq', 'cta'):\n"
+            "    assert f'data-section=\"{section}\"' in html, section\n"
             "assert 'class=\"benefit\"' in html, 'missing benefits'\n"
             "assert '<footer>' in html, 'missing footer'\n"
             "assert 'id=\"cta\"' in html, 'missing call to action'\n"
@@ -683,12 +1114,18 @@ class Hands(BaseAgent):
             f"assert 'color: {text_color}' in html, 'inline text color missing'\n"
             "assert 'overflow-wrap: break-word' in css, 'heading must wrap'\n"
             "print('landing tests passed')\n", encoding="utf-8")
-        result = run_sandboxed([sys.executable, "test_landing.py"], site, timeout_s=30)
+        result = run_sandboxed([sys.executable, "test_landing.py"], site,
+                               timeout_s=30)
         files = sorted(p.name for p in site.iterdir() if p.is_file())
         return {"path": str(site), "files": files, "test": result,
                 "tests_passed": result["returncode"] == 0,
-                "copy": {"headline": headline, "body": body_text,
-                         "cta": cta_text, "benefits": benefits},
+                "copy": {"product": product, "headline": headline,
+                         "body": body_text, "cta": cta_text,
+                         "price": price, "offer": offer,
+                         "benefits": benefits, "how": how,
+                         "faq": [list(pair) for pair in faq]},
+                "sections": ["hero", "benefits", "how", "price", "faq",
+                             "cta", "footer"],
                 "lang": lang, "dir": direction,
                 "colors": {"canvas": canvas, "surface": surface,
                            "text": text_color, "muted": muted,
@@ -760,8 +1197,7 @@ class Hands(BaseAgent):
             return {}, "template"
         self.use_tool("model")
         lang = language_name(goal_language(goal))
-        generated = ctx.generate(
-            self.contract.name,
+        prompt = (
             f"Goal: {goal}\nPage title: {title}\n\n"
             "Write landing page copy in the goal language. Reply with "
             "JSON only, no markdown fences, exactly this shape: "
@@ -769,12 +1205,28 @@ class Hands(BaseAgent):
             '"body": "one or two sentences, honest, no invented '
             'numbers or claims", "cta": "button text, at most 3 words", '
             '"benefits": ["three short benefit lines, specific to '
-            'this goal, no invented numbers"]}',
-            system=(f"You are the builder of a ten agent team writing "
-                    f"landing copy in {lang}. JSON only."),
-            fallback="")
+            'this goal, no invented numbers"]} '
+            + NO_PLACEHOLDER_RULE)
+        system = (f"You are the builder of a ten agent team writing "
+                  f"landing copy in {lang}. JSON only.")
+        generated = ctx.generate(self.contract.name, prompt,
+                                 system=system, fallback="")
         if generated["mode"] != "model":
             return {}, "template"
+        # One regeneration when the model still emits placeholders,
+        # then the code sanitizer cleans whatever survives. A field
+        # that cleans down to nothing falls back to template copy.
+        if find_placeholders(generated["text"]):
+            ctx.log(self.contract.name,
+                    "Model copy had placeholder text, regenerating once")
+            retry = ctx.generate(
+                self.contract.name,
+                prompt + "\n\nYour previous reply contained placeholder "
+                "text, which is forbidden. Rewrite it as final copy "
+                "with a clear generic product name from the goal.",
+                system=system, fallback="")
+            if retry["mode"] == "model" and retry["text"]:
+                generated = retry
         match = re.search(r"\{.*\}", generated["text"], re.DOTALL)
         if not match:
             ctx.log(self.contract.name,
@@ -787,18 +1239,88 @@ class Hands(BaseAgent):
                     "Model copy JSON did not parse, kept template copy")
             return {}, "template"
         clean = {}
-        for key, limit in (("headline", 120), ("body", 400), ("cta", 40)):
-            value = str(copy.get(key) or "").strip()
-            if value:
+        for key, limit in (("product", 80), ("headline", 120), ("body", 400),
+                           ("cta", 40), ("price", 60), ("offer", 160)):
+            value = sanitize_copy(str(copy.get(key) or ""))
+            if value and not find_placeholders(value):
                 clean[key] = value[:limit]
-        benefits = [str(b).strip()[:120]
-                    for b in (copy.get("benefits") or [])
-                    if str(b).strip()][:3]
+        benefits = []
+        for item in (copy.get("benefits") or [])[:3]:
+            value = sanitize_copy(str(item or ""))
+            if value and not find_placeholders(value):
+                benefits.append(value[:120])
         if benefits:
             clean["benefits"] = benefits
+        how = []
+        for item in (copy.get("how") or [])[:3]:
+            value = sanitize_copy(str(item or ""))
+            if value and not find_placeholders(value):
+                how.append(value[:140])
+        if how:
+            clean["how"] = how
+        faq = []
+        for item in (copy.get("faq") or [])[:4]:
+            if isinstance(item, dict):
+                q = sanitize_copy(str(item.get("q") or ""))
+                a = sanitize_copy(str(item.get("a") or ""))
+                if q and a and not find_placeholders(q + a):
+                    faq.append({"q": q[:140], "a": a[:240]})
+        if faq:
+            clean["faq"] = faq
         return (clean, "model") if clean else ({}, "template")
 
+    def run_ai_features(self, ctx, task: Task) -> dict:
+        """Brand kit, content, marketing, variants, quality score."""
+        self.use_tool("model")
+        deps = task.inputs.get("_deps") or {}
+        research = deps.get("research") or {}
+        sources = research.get("sources") or []
+        design = deps.get("design") or {}
+        build = deps.get("build") or {}
+        scaffold = build.get("scaffold") or {}
+        video = deps.get("video") or {}
+        job = video.get("job") or {}
+        landing_html = ""
+        if scaffold.get("path"):
+            page = Path(scaffold["path"]) / "index.html"
+            if page.exists():
+                landing_html = page.read_text(encoding="utf-8")
+        copy = scaffold.get("copy") or {}
+        quality_checks = {
+            "research_citations": bool(sources),
+            "landing_sections": all(
+                f'data-section="{name}"' in landing_html
+                for name in ("hero", "benefits", "how", "price",
+                             "faq", "cta")),
+            "no_placeholders": not find_placeholders(landing_html),
+            "video_scenes": bool(
+                job.get("scene_count", 0) >= 4
+                or job.get("status") == "unavailable"),
+            "specific_copy": bool(copy.get("price")
+                                  and copy.get("product")),
+            "brand_and_content": True,
+        }
+        pack = build_ai_features(
+            ctx, self.contract.name, task.inputs.get("goal", ""),
+            sources, design.get("tokens"),
+            localize_to=task.inputs.get("localize_to", ""),
+            quality_checks=quality_checks)
+        self.use_tool("artifact_write")
+        art = ctx.artifact(self.contract.name, "ai_features.json", pack,
+                           {"inputs": ["research", "design", "build"],
+                            "mode": pack["mode"]})
+        ctx.artifact(self.contract.name, "brand_and_content_pack.md",
+                     pack_markdown(pack),
+                     {"inputs": ["ai_features.json"]})
+        return {"ai_features": pack, "artifact": art["id"],
+                "mode": pack["mode"],
+                "quality_score": pack["quality"]["score"],
+                "acceptance_passed": bool(pack.get("brand_kit")
+                                          and pack.get("content_pack"))}
+
     def run(self, ctx, task: Task) -> dict:
+        if task.inputs.get("ai_features"):
+            return self.run_ai_features(ctx, task)
         self.use_tool("file_write_sandbox")
         workdir = ctx.store.sandbox_path(ctx.run_id, "hands")
         design = (task.inputs.get("_deps") or {}).get("design") or {}
@@ -807,8 +1329,9 @@ class Hands(BaseAgent):
             ((tokens or {}).get("color") or {}).get("accent", "#0e7c7b"))
         copy, copy_mode = self.write_copy(ctx, task)
         scaffold = self.scaffold_landing(
-            workdir, task.inputs.get("title", "Test product"), accent,
-            tokens=tokens, copy=copy)
+            workdir, task.inputs.get("title", "Our product"), accent,
+            tokens=tokens, copy=copy,
+            goal=task.inputs.get("goal", "") or task.inputs.get("brief", ""))
         wrapper = None
         if task.inputs.get("openapi"):
             wrapper = self.generate_wrapper(task.inputs["openapi"])

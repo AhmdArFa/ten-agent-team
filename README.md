@@ -3,8 +3,8 @@
 A standalone multi agent system. You give one goal, and a team of ten
 specialized agents plans it, researches it, designs it, builds it, reviews
 it, runs tools for it, controls cost and context, supervises parallel work,
-and lets you talk to the team from a simple chat page in Arabic (RTL) and
-English, by typing or by voice.
+and lets you talk to the team from a simple chat page in English by
+default, with full Arabic (RTL) one click away, by typing or by voice.
 
 Built with Python 3.12 standard library only, plus vanilla HTML, CSS, and
 JavaScript. No pip installs. No build step. One command to run.
@@ -30,8 +30,9 @@ server with Ctrl+C, run `git pull`, then start it again.
 
 Open http://127.0.0.1:8765 in your browser. The first visit asks you to
 create the admin account. After that, users register on the free plan,
-and the admin can assign plans from the admin panel. The chat starts in
-Arabic with full RTL, and one button switches it to English. Type your
+and the admin can assign plans from the admin panel. The interface starts in English (LTR). The language button switches
+the whole interface to Arabic (RTL) and back, and the choice persists.
+Generated output follows the goal language. Type your
 goal or press the speak button, send, and the result cards come back in
 the chat. A model status line under the composer names the connected
 model, or says template mode with a setup hint.
@@ -59,11 +60,16 @@ docker compose up --build
 Who it is for: an operator who wants to sell or run an AI agent team as a
 service, and customers who want finished work packages without learning
 tools. The user writes or speaks one goal in Arabic or English, for
-example a launch package with a plan, design, landing page, vertical
-captioned video, review, and cost ledger. The team routes the goal to
+for example the built in real product demo: a complete launch package
+for Darna specialty coffee, premium Arabica 250g at EGP 349 for coffee
+lovers in Egypt, with cited research, design, landing page, scene based
+vertical video, review, and cost ledger. The team routes the goal to
 the agents it needs, works behind the scenes, and returns grouped result
 cards in the chat: summary, video player, landing preview, design,
-research, plan, 3D scene, review findings, cost, and downloadable files.
+research with source links, design brief, blind review, plan, 3D scene,
+brand kit, content pack,
+marketing intelligence, creative variants, quality score, next actions,
+review findings, cost, and downloadable files.
 
 What the operator gains: accounts with roles, four editable plans with
 monthly run quotas, per run token budgets, and feature gates enforced on
@@ -95,13 +101,13 @@ Default plans, prices in EGP per month, all editable by the admin:
 | Plan | Price | Runs per month | Token budget per run | Features | Retention |
 |------|-------|----------------|----------------------|----------|-----------|
 | Free | 0 | 10 | 20,000 | Research | 7 days |
-| Silver | 299 | 50 | 60,000 | Video, voice, research | 30 days |
-| Gold | 699 | 200 | 200,000 | Video, 3D, voice, research, priority | 90 days |
+| Silver | 299 | 50 | 60,000 | Video, voice, research, AI features | 30 days |
+| Gold | 699 | 200 | 200,000 | Video, 3D, voice, research, priority, AI features, localization | 90 days |
 | Platinum | 1,499 | Unlimited | 500,000 | Everything | 365 days |
 
 Limits are enforced in code before a run starts. A goal that needs a
-locked feature, or a user over the monthly quota, gets a clear Arabic
-upgrade message in the chat and no run starts. The token budget of a run
+locked feature, or a user over the monthly quota, gets a clear upgrade
+message in the interface language in the chat and no run starts. The token budget of a run
 is capped by the plan. Retention days are the plan policy value shown to
 the user; automatic deletion of old artifacts is not implemented yet.
 
@@ -118,7 +124,7 @@ implementation here is original. No code was copied from those projects.
 | 1 | Designer | المصمم | Creates DESIGN.md design systems, design tokens in JSON and CSS variables, component specifications, token quality checks (contrast, spacing and type scales), and screenshot critiques against the tokens. |
 | 2 | Video Editor | المونتير | Real ffmpeg jobs: probe, trim, vertical resize and crop, captions burned into the video when the ffmpeg subtitles filter is available (sidecar .srt kept too, honest fallback otherwise), export presets. Reports unavailable honestly if ffmpeg is missing. |
 | 3 | 3D Artist | فنان 3D | Turns a brief into a Blender Python scene script and an asset manifest, then renders through a Blender adapter when Blender is installed. Reports unavailable honestly otherwise. |
-| 4 | Researcher | الباحث | Cited research briefs from provided sources, Agent-Reach when the operator enabled it, or a configured MCP search tool. Every claim carries a source, date, and citation. Abstains when evidence is missing and flags unsupported claims. |
+| 4 | Researcher | الباحث | Cited research briefs from live public web research by default (Bing RSS and Wikipedia, no keys), the bundled MCP search server, Agent-Reach when enabled, or provided sources. Every claim carries a source, date, and citation. Abstains when evidence is missing and flags unsupported claims. |
 | 5 | Project Manager | مدير المشروع | Intake questions, specification, task graph with dependencies and acceptance criteria, and a retrospective at the end of a run. |
 | 6 | Reviewer | المراجع | Line level annotations with severity, automated checks first including landing page UI quality checks (contrast, headings, alt text, labels, RTL), approve or request changes. Approval binds to the exact reviewed version. |
 | 7 | Accountant | المحاسب | Token and cost budgets with hard stops, context packs with a drop report, and a deterministic ledger that reconciles with recorded calls. |
@@ -172,9 +178,9 @@ you want in the goal.
 
 ## Chat interface and result cards
 
-The main screen is a chat, Arabic RTL by default with an English toggle.
+The main screen is a chat, English LTR by default with a full Arabic RTL toggle that persists.
 Type a goal in the chat input, or press the speak button and say it: voice
-input uses the Web Speech API with Arabic (ar-EG) recognition by default
+input uses the Web Speech API with English (en-US) recognition by default in English mode and Arabic (ar-EG) in Arabic mode
 and English when the interface is in English. Browsers without speech
 recognition show a clear message and typing keeps working. Sending starts
 the run. While the team works, the chat shows simple progress in plain
@@ -203,7 +209,11 @@ team/
   models.py          Tasks, agent contracts, deterministic token estimation
   providers.py       Ollama detection, OpenAI compatible provider, template fallback
   mcp.py             MCP stdio JSON-RPC client, registry, approval classification
-  research.py        Live research adapter: Agent-Reach, MCP search, abstention
+  research.py        Live research: Agent-Reach, MCP search, built in web, abstention
+  websearch.py       Built in public web research, no keys or accounts
+  mcp_server.py      Bundled read only MCP server, default when unconfigured
+  ai_features.py     Brand kit, content pack, marketing, variants, quality
+  elephant_goldfish.py  Design brief, blind review gate, fix round
   quality.py         Design token and landing page UI quality checks
   integrations.py    Admin integration status with honest setup hints
   plans.py           Plan definitions, feature gates, quota checks
@@ -337,21 +347,44 @@ only when the operator installed and configured them.
 Actually used now:
 
 - **MCP tool layer** (pattern from modelcontextprotocol). An original
-  stdio JSON-RPC client: configure servers, list tools, call tools.
+  stdio JSON-RPC client plus a bundled read only MCP server
+  (search_web and fetch_page) that is configured by default, so MCP is
+  available out of the box with no installs. Operator servers replace
+  the default. Set TEAM_MCP_DEFAULT_DISABLE=1 to turn the default off.
   Hands and Researcher can call configured tools through the same
   permission and approval model as everything else. Read only tools
   run directly. Mutating tools, including unknown tools, need approval
   bound to the exact server, tool, and arguments. The admin panel
   shows each server name, tool count, and status, never commands,
   arguments, or env values.
-- **Live research** (pattern from Agent-Reach and last30days). When
-  the operator installed Agent-Reach and enabled it, the Researcher
-  uses it read only for public web research with sources and
-  citations. Otherwise a configured read only MCP search tool is
-  used. Otherwise the Researcher abstains honestly. LinkedIn is
-  refused, cookies and logged in platform access are refused, and
-  blocked domains are dropped from results. The research card shows
-  source links when sources exist.
+- **Live research by default** (pattern from Agent-Reach and
+  last30days). Built in public web research through Bing RSS and the
+  Wikipedia search API needs no keys, cookies, or accounts, and the
+  bundled MCP search server uses the same sources. Agent-Reach, when
+  installed and enabled, and operator MCP search servers are optional
+  upgrades that take priority. The Researcher abstains honestly only
+  when the network truly fails. LinkedIn is refused, cookies and
+  logged in platform access are refused, and blocked domains are
+  dropped from results. Set TEAM_WEB_RESEARCH_DISABLE=1 to turn the
+  built in adapter off. The research card shows source links.
+- **AI features layer.** Smart goal intake with an enhanced brief and
+  clarifying questions, brand kit, social content pack with a 7 day
+  calendar, marketing intelligence with cited competitor angles and
+  SEO fields, creative A/B variants with a recommended pick, a rubric
+  quality score computed in code, next actions and risks, and optional
+  Arabic or English localization of the content pack. The model writes
+  when connected; deterministic goal specific templates are the honest
+  labelled fallback. AI features unlock on Silver, localization on
+  Gold, enforced on the server with an upgrade message.
+- **Built in scene renderer.** Multi scene vertical video at 720x1280:
+  hook, product, benefits, and call to action scenes with designed
+  branded frames, slow zoom, crossfade transitions, and large burned
+  captions per scene, around 14 seconds, ffprobe verified. This is
+  ffmpeg, not Hyperframes, and it is labelled that way.
+- **Placeholder defense.** Prompts forbid fill in markers, a code
+  sanitizer cleans model copy in Arabic and English, one regeneration
+  runs when placeholders appear, and the Reviewer blocks approval if
+  placeholder text is visible on the landing page.
 - **Design and review quality checks** (patterns from
   ui-ux-pro-max-skill and impeccable, plus awesome-design-md tokens).
   The Designer validates its tokens: WCAG contrast ratios for every
@@ -365,8 +398,8 @@ Actually used now:
 Detected only, honestly labelled:
 
 - **Hyperframes** (HeyGen) is detected in the admin integrations
-  section and in the video job record, but rendering still runs
-  through the ffmpeg pipeline. A clean adapter needs a Node project
+  section and in the video job record, but rendering runs through the
+  built in scene renderer (ffmpeg), never claimed as Hyperframes. A clean adapter needs a Node project
   scaffold and render dependencies, which would break the standard
   library only rule, so it stays roadmap until it can be an optional
   external renderer behind detection, like Blender.
@@ -426,9 +459,36 @@ Optional: `TEAM_AGENT_REACH_CMD` when the command is not
 with a `{query}` placeholder when your installed version needs
 different arguments, for example `'["search","{query}","--json"]'`.
 Arguments asking for cookies, login, or LinkedIn are refused by the
-system. Without Agent-Reach, configure an MCP search server instead,
-or the Researcher keeps abstaining without provided sources.
+system. Without Agent-Reach, the bundled MCP search server and the
+built in public web research run by default, no keys or accounts.
+The Researcher abstains honestly only when the network truly fails.
 
+
+## Elephant-Goldfish design gate
+
+Before anything is built, the pipeline runs a design gate:
+
+1. Elephant: the Project Manager, with full context (goal, research
+   sources, design tokens), writes a design brief with no
+   implementation: product, audience, price and offer, deliverables,
+   landing page sections, video scenes, research evidence, acceptance
+   criteria, non goals, risks.
+2. Goldfish: the Reviewer blind reviews the document alone. It never
+   receives the goal or chat context, in code or in the model prompt.
+   Every question it cannot answer from the document, every
+   misunderstanding, placeholder, or vague phrase is a design defect.
+3. Fix round: the Project Manager repairs exactly those defects in
+   the document.
+4. Blind recheck: the Reviewer reads only the fixed document and
+   decides pass or block. Maker tasks depend on this gate, so a block
+   stops Hands, Video, and 3D before they build the wrong thing.
+5. Then the team builds step by step with tests, and the final review
+   checks the blind gate passed.
+
+Result cards show the Design brief and the Blind review with its
+questions, unanswered items, defect list, fix round, and decision.
+Artifacts: `design_brief.md`, `blind_review.json`,
+`design_brief_fixed.md`, `blind_review_recheck.json`.
 
 ## Approval and security model
 
@@ -451,7 +511,8 @@ or the Researcher keeps abstaining without provided sources.
   reverse proxy and TLS before any wider exposure.
 - No demo mode, no demo route, no sample accounts, and no card data
   anywhere. Test fixtures live in `fixtures/` and `tests/` only, and the
-  acceptance product is fictional and labeled as a test run.
+  acceptance demo uses the Darna specialty coffee product and is
+  labeled as a test run.
 
 ## API guide
 
@@ -530,10 +591,14 @@ the admin integrations endpoint.
 
 ## Acceptance scenario
 
-`python3 run.py acceptance` builds a launch package for a fictional test
-product and verifies, with checks printed as JSON:
+`python3 run.py acceptance` builds a launch package for Darna specialty
+coffee, 250g at EGP 349, and verifies, with checks printed as JSON:
 
 - Project Manager asks questions and writes the spec and task graph.
+- Elephant-Goldfish gate: a full context design brief with no
+  implementation, a blind review that reads only the document, a
+  defective document blocks, the fix round repairs it, and the blind
+  recheck passes before Hands builds anything.
 - Researcher produces a cited brief, abstains on one unsupported question,
   and flags one unsupported claim.
 - Designer produces DESIGN.md and tokens, and flags a purple violation.
@@ -567,11 +632,15 @@ product and verifies, with checks printed as JSON:
   the admin revenue figure is an estimate from prices and active users.
 - Without a reachable model the app runs in labelled template mode.
   Template output is structured and honest, and it is not model quality.
-- Live research needs an operator installed source: Agent-Reach
-  enabled explicitly, or a configured read only MCP search tool.
-  Without one, the Researcher works from provided sources and abstains
-  otherwise. Public sources only, no LinkedIn, no cookies, no logged
-  in access. Research quality depends on the configured source.
+- Live research runs by default through the bundled MCP search
+  server and built in public web research (Bing RSS and Wikipedia),
+  no keys, cookies, or accounts. Agent-Reach and operator MCP search
+  are optional upgrades. Public sources only, no LinkedIn, no logged
+  in access. Source relevance can be weak for Arabic brand queries;
+  citations are real and claims stay grounded in them.
+- Localization is tier gated and structured; template localization
+  keeps the original caption text with a language label and note.
+  Model translation quality depends on the connected model.
 - The priority plan feature is a plan flag today. Runs are not queued by
   priority yet. Artifact retention days are policy values, automatic
   deletion is not implemented yet.

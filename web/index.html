@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ar" dir="rtl">
+<html lang="en" dir="ltr">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -9,105 +9,115 @@
 <body>
 <header>
   <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
-    <div><h1 id="t-title">فريق الوكلاء العشرة</h1>
-    <p id="t-subtitle">قولنا عايز إيه، والفريق يشتغل ويرجعلك بالنتيجة هنا</p></div>
+    <div><h1 id="t-title">Ten Agent Team</h1>
+    <p id="t-subtitle">Tell us what you want. The team works and brings the result back here</p></div>
   </div>
   <div class="row tight">
-    <nav id="main-nav" class="main-nav" aria-label="التنقل">
-      <button id="nav-chat" type="button">الشات</button>
-      <button id="nav-account" type="button">حسابي</button>
-      <button id="nav-admin" type="button" hidden>لوحة الإدارة</button>
-      <button id="logout-btn" type="button" hidden>خروج</button>
+    <nav id="main-nav" class="main-nav" aria-label="Navigation">
+      <button id="nav-chat" type="button">Chat</button>
+      <button id="nav-account" type="button">My account</button>
+      <button id="nav-admin" type="button" hidden>Admin panel</button>
+      <button id="logout-btn" type="button" hidden>Log out</button>
     </nav>
-    <button id="lang-btn" type="button">English</button>
+    <button id="lang-btn" type="button">العربية</button>
   </div>
 </header>
 
 <main>
   <section id="auth-card" class="card auth-card" hidden>
-    <h2 id="auth-title">سجل دخولك</h2>
+    <h2 id="auth-title">Log in</h2>
     <p id="auth-subtitle" class="muted"></p>
     <form id="auth-form">
-      <label for="auth-name" id="t-auth-name">الاسم</label>
+      <label for="auth-name" id="t-auth-name">Name</label>
       <input id="auth-name" type="text" autocomplete="name">
-      <label for="auth-email" id="t-auth-email">البريد الإلكتروني</label>
+      <label for="auth-email" id="t-auth-email">Email</label>
       <input id="auth-email" type="email" required autocomplete="email">
-      <label for="auth-password" id="t-auth-password">كلمة السر</label>
+      <label for="auth-password" id="t-auth-password">Password</label>
       <input id="auth-password" type="password" required minlength="8"
              autocomplete="current-password">
       <div class="row">
-        <button id="auth-submit" class="primary" type="submit">دخول</button>
-        <button id="auth-toggle" type="button">اعمل حساب جديد</button>
+        <button id="auth-submit" class="primary" type="submit">Log in</button>
+        <button id="auth-toggle" type="button">Create account</button>
       </div>
       <p id="auth-error" class="auth-error" role="alert"></p>
     </form>
   </section>
 
   <section id="account-card" class="card" hidden>
-    <h2 id="t-account">حسابي</h2>
+    <h2 id="t-account">My account</h2>
     <div id="account-body"></div>
-    <h3 id="t-plans">الباقات</h3>
+    <h3 id="t-plans">Plans</h3>
     <div id="plans-grid" class="plans-grid"></div>
-    <h3 id="t-history">تشغيلاتي</h3>
+    <h3 id="t-history">My runs</h3>
     <ul id="history-list" class="list"></ul>
   </section>
 
   <section id="admin-card" class="card" hidden>
-    <h2 id="t-admin">لوحة الإدارة</h2>
+    <h2 id="t-admin">Admin panel</h2>
     <div id="admin-stats" class="stats-grid"></div>
-    <h3 id="t-admin-users">المستخدمون</h3>
+    <h3 id="t-admin-users">Users</h3>
     <div id="admin-users"></div>
-    <h3 id="t-admin-plans">تعديل الباقات</h3>
+    <h3 id="t-admin-plans">Edit plans</h3>
     <div id="admin-plans"></div>
-    <h3 id="t-admin-integrations">التكاملات والأدوات</h3>
+    <h3 id="t-admin-integrations">Integrations and tools</h3>
     <div id="admin-integrations"></div>
-    <h3 id="t-admin-runs">أحدث التشغيلات</h3>
+    <h3 id="t-admin-runs">Recent runs</h3>
     <ul id="admin-runs" class="list"></ul>
   </section>
 
   <section id="chat-card" class="card chat-card" aria-labelledby="chat-h">
-    <h2 id="chat-h" class="visually-hidden">المحادثة</h2>
+    <h2 id="chat-h" class="visually-hidden">Conversation</h2>
     <div id="chat" class="chat" aria-live="polite"></div>
     <div id="examples" class="examples"></div>
     <div id="output"></div>
+    <div class="run-options row tight">
+      <label class="check-label"><input id="ai-features" type="checkbox" checked>
+        <span id="t-ai-features">AI features: brand, content, marketing</span></label>
+      <label class="check-label"><span id="t-localize">Localize content</span>
+        <select id="localize-to">
+          <option value="" id="t-localize-none">No translation</option>
+          <option value="en">English</option>
+          <option value="ar">العربية</option>
+        </select></label>
+    </div>
     <form id="composer" class="composer">
-      <label for="goal" id="t-goal-label" class="visually-hidden">اكتب الهدف</label>
+      <label for="goal" id="t-goal-label" class="visually-hidden">Write your goal</label>
       <textarea id="goal" rows="2"
-        placeholder="اكتب هدفك هنا، مثال: جهز حزمة إطلاق منتج تجريبي بصفحة هبوط وفيديو"></textarea>
-      <button id="voice-btn" type="button">اتكلم</button>
-      <button id="send-btn" class="primary" type="submit">ابعت</button>
+        placeholder="Write your goal, for example: launch Darna specialty coffee with a landing page and video"></textarea>
+      <button id="voice-btn" type="button">Speak</button>
+      <button id="send-btn" class="primary" type="submit">Send</button>
     </form>
     <p id="status" role="status"></p>
     <p id="model-status" class="muted"></p>
   </section>
 
   <details id="tech-details" class="card tech">
-    <summary id="t-tech">تفاصيل تقنية</summary>
+    <summary id="t-tech">Technical details</summary>
     <div class="row">
-      <label for="budget" id="t-budget-label">ميزانية التوكن</label>
+      <label for="budget" id="t-budget-label">Token budget</label>
       <input id="budget" type="number" value="200000" min="1000">
-      <button id="acceptance-btn" type="button">شغل اختبار القبول الكامل</button>
+      <button id="acceptance-btn" type="button">Run full acceptance scenario</button>
     </div>
-    <h3 id="agents-h">الوكلاء</h3>
+    <h3 id="agents-h">Agents</h3>
     <div id="agents" class="grid"></div>
     <div class="row spread">
-      <h3 id="run-h">التشغيل الحالي</h3>
+      <h3 id="run-h">Current run</h3>
       <div class="row tight">
-        <button id="pause-btn" type="button" disabled>إيقاف مؤقت</button>
-        <button id="resume-btn" type="button" disabled>استئناف</button>
-        <button id="cancel-btn" class="danger" type="button" disabled>إلغاء</button>
+        <button id="pause-btn" type="button" disabled>Pause</button>
+        <button id="resume-btn" type="button" disabled>Resume</button>
+        <button id="cancel-btn" class="danger" type="button" disabled>Cancel</button>
       </div>
     </div>
-    <p id="run-meta" class="muted">لا يوجد تشغيل بعد.</p>
-    <h3 id="t-tasks">المهام</h3>
+    <p id="run-meta" class="muted">No run yet.</p>
+    <h3 id="t-tasks">Tasks</h3>
     <ul id="tasks" class="list"></ul>
-    <h3 id="t-approvals">الموافقات</h3>
+    <h3 id="t-approvals">Approvals</h3>
     <ul id="approvals" class="list"></ul>
-    <h3 id="t-artifacts">المخرجات</h3>
+    <h3 id="t-artifacts">Artifacts</h3>
     <ul id="artifacts" class="list"></ul>
-    <h3 id="t-ledger">التكلفة والسياق</h3>
+    <h3 id="t-ledger">Cost and context</h3>
     <pre id="ledger" class="box"></pre>
-    <h3 id="t-events">السجل المباشر</h3>
+    <h3 id="t-events">Live log</h3>
     <pre id="events" class="box" aria-live="polite"></pre>
   </details>
 </main>

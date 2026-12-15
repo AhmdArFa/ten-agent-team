@@ -6,6 +6,7 @@ import os
 import queue
 import re
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -98,7 +99,18 @@ def load_mcp_configs() -> tuple:
     if not raw_text:
         path = os.environ.get("TEAM_MCP_CONFIG", "").strip()
         if not path:
-            return [], ""
+            # MCP works out of the box: the bundled read only public
+            # web server is the default. Operator config replaces it.
+            # TEAM_MCP_DEFAULT_DISABLE=1 turns the default off.
+            if os.environ.get("TEAM_MCP_DEFAULT_DISABLE") == "1":
+                return [], ""
+            repo_root = str(Path(__file__).resolve().parent.parent)
+            return [MCPServerConfig("builtin", {
+                "command": sys.executable,
+                "args": ["-m", "team.mcp_server"],
+                "cwd": repo_root,
+                "read_only_tools": ["search_web", "fetch_page"],
+            })], ""
         source = "TEAM_MCP_CONFIG"
         try:
             raw_text = Path(path).read_text(encoding="utf-8")
@@ -351,8 +363,9 @@ class MCPRegistry:
         if not self.configs:
             return {"configured": False, "available": False,
                     "detail": "No MCP servers configured.",
-                    "hint": "Set TEAM_MCP_SERVERS or TEAM_MCP_CONFIG to "
-                            "connect external MCP tools.",
+                    "hint": "Remove TEAM_MCP_DEFAULT_DISABLE to restore the "
+                            "bundled MCP server, or set TEAM_MCP_SERVERS "
+                            "to connect external MCP tools.",
                     "servers": []}
         cache_key = "|".join(c.fingerprint() for c in self.configs)
         cache = MCPRegistry._cache

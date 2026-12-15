@@ -5,7 +5,10 @@ import re
 
 from ..models import (AgentContract, BudgetExceeded, Task, estimate_tokens,
                       goal_language, language_name)
-from ..quality import blocking, check_landing_html
+from ..elephant_goldfish import (blind_review, build_design_brief,
+                                 fix_design_brief)
+from ..quality import (NO_PLACEHOLDER_RULE, blocking,
+                       check_landing_html, sanitize_copy)
 from ..runtime import BaseAgent
 
 
@@ -82,7 +85,75 @@ class ProjectManager(BaseAgent):
             "problems before any external action.\n"
         )
 
+    def run_design_brief(self, ctx, task: Task) -> dict:
+        """Elephant: full-context design brief, no implementation."""
+        self.use_tool("model")
+        goal = task.inputs.get("goal", "")
+        deps = task.inputs.get("_deps") or {}
+        sources = (deps.get("research") or {}).get("sources") or []
+        tokens = (deps.get("design") or {}).get("tokens")
+        template_brief = build_design_brief(goal, sources, tokens)
+        lang = language_name(goal_language(goal))
+        generated = ctx.generate(
+            self.contract.name,
+            f"Goal: {goal}\n"
+            f"Research sources: {json.dumps(sources, ensure_ascii=False)}\n"
+            f"Design tokens: {json.dumps(tokens, ensure_ascii=False)}\n\n"
+            "Write a design brief in Markdown, design only, no "
+            "implementation code. A blind reviewer with no prior "
+            "context will read only this document, so it must answer "
+            "everything on its own. Required sections, exact headings: "
+            "Product, Audience, Price and offer, Deliverables, Landing "
+            "page sections, Video scenes, Research evidence, Acceptance "
+            "criteria, Non goals, Risks and missing facts. Landing "
+            "sections must name hero, benefits, how, price, faq, cta in "
+            "order. Video must name 4 scenes and duration. Price must "
+            "be a concrete number from the goal, or explicitly not "
+            "stated with do not invent handling. Do not invent facts. "
+            + NO_PLACEHOLDER_RULE,
+            system=(f"You are the elephant in an Elephant-Goldfish "
+                    f"design gate. Write in {lang}. Concrete, complete, "
+                    "self contained."),
+            fallback=template_brief)
+        brief = sanitize_copy(generated["text"])
+        # A model brief that drops required sections is kept as is:
+        # the blind reviewer will flag the defects and the fix round
+        # repairs them before building. That is the method working.
+        self.use_tool("artifact_write")
+        art = ctx.artifact(self.contract.name, "design_brief.md", brief,
+                           {"inputs": ["goal", "research", "design"],
+                            "tools": ["model"], "mode": generated["mode"],
+                            "model": generated["model"],
+                            "method": "elephant-goldfish"})
+        return {"design_brief": brief, "brief_artifact": art["id"],
+                "mode": generated["mode"], "acceptance_passed": bool(brief)}
+
+    def run_design_fix(self, ctx, task: Task) -> dict:
+        """Elephant fix round after blind review defects."""
+        self.use_tool("artifact_write")
+        goal = task.inputs.get("goal", "")
+        deps = task.inputs.get("_deps") or {}
+        blind = deps.get("blind_review") or {}
+        original = (deps.get("design_brief") or {}).get("design_brief", "")
+        sources = task.inputs.get("sources") or (
+            (deps.get("research") or {}).get("sources") or [])
+        fixed = fix_design_brief(original, blind.get("defects", []),
+                                 goal, sources)
+        art = ctx.artifact(self.contract.name, "design_brief_fixed.md",
+                           fixed,
+                           {"inputs": ["design_brief.md", "blind_review"],
+                            "tools": ["artifact_write"],
+                            "method": "elephant-goldfish",
+                            "defects_fixed": len(blind.get("defects", []))})
+        return {"design_brief": fixed, "brief_artifact": art["id"],
+                "defects_fixed": len(blind.get("defects", [])),
+                "acceptance_passed": bool(fixed)}
+
     def run(self, ctx, task: Task) -> dict:
+        if task.inputs.get("design_brief"):
+            return self.run_design_brief(ctx, task)
+        if task.inputs.get("design_fix"):
+            return self.run_design_fix(ctx, task)
         self.use_tool("model")
         goal = task.inputs.get("goal", "")
         constraints = task.inputs.get("constraints", {})
@@ -100,11 +171,12 @@ class ProjectManager(BaseAgent):
             "(one line per task with the owning role), Acceptance "
             "criteria. Be concrete about this goal. Do not invent "
             "numbers, prices, deadlines, or facts that are not in the "
-            "goal. No publishing, sending, or spending without approval.",
+            "goal. No publishing, sending, or spending without approval. "
+            + NO_PLACEHOLDER_RULE,
             system=(f"You are the project manager of a ten agent team. "
                     f"Write in {lang}. Short, concrete, no filler."),
             fallback=template_spec)
-        spec = generated["text"]
+        spec = sanitize_copy(generated["text"])
         if generated["mode"] == "template":
             spec = ("<!-- Template mode: no model connected, this spec "
                     "comes from code templates. -->\n" + spec)
@@ -235,7 +307,7 @@ class Researcher(BaseAgent):
                 "with its citation like [S1]. If a question is not "
                 "answered by the sources, write an explicit abstention "
                 "for it. Never add facts, numbers, or sources that are "
-                "not listed above.",
+                "not listed above. " + NO_PLACEHOLDER_RULE,
                 system=(f"You are the researcher of a ten agent team. "
                         f"Write in {lang}. Citations or abstention, "
                         "nothing else."),
@@ -247,7 +319,7 @@ class Researcher(BaseAgent):
                     f"- [S{i}] {s.get('title', '')} ({s.get('date', '')}) "
                     f"{s.get('url', '')}"
                     for i, s in enumerate(sources, start=1))
-                result["brief"] = (generated["text"].rstrip()
+                result["brief"] = (sanitize_copy(generated["text"])
                                    + "\n\n## Sources\n" + sources_list + "\n")
                 mode = "model"
                 model_name = generated["model"]
@@ -337,7 +409,66 @@ class Reviewer(BaseAgent):
                 "reason": reason, "failing_checks": failing,
                 "version_hash": version_hash}
 
+    def run_blind_review(self, ctx, task: Task) -> dict:
+        """Goldfish: blind review of the design document only.
+
+        Isolation is structural: this branch reads only the design
+        document from its dependency output. The goal, chat, and
+        constraints are never passed in, and the model prompt below
+        is built from the document alone.
+        """
+        self.use_tool("checks_run")
+        deps = task.inputs.get("_deps") or {}
+        doc = ""
+        for dep in deps.values():
+            if isinstance(dep, dict) and dep.get("design_brief"):
+                doc = dep["design_brief"]
+                break
+        result = blind_review(doc)
+        result["round"] = task.inputs.get("blind_round", 1)
+        # Model enrichment, document only. The deterministic checks
+        # above own the pass or block decision; the model can only add
+        # questions a fresh reader would ask.
+        self.use_tool("model")
+        generated = ctx.generate(
+            self.contract.name,
+            "You have no prior context. Read only this design document "
+            "and list up to 5 questions you cannot answer from it, one "
+            "per line. If everything is answerable, write: none.\n\n"
+            + doc,
+            system="You are a blind reviewer. The document is your "
+                   "only context. Never assume facts outside it.",
+            fallback="none")
+        extra = []
+        if generated["mode"] == "model":
+            for line in generated["text"].splitlines():
+                line = line.strip(" -*")
+                if line and line.lower() != "none" and "?" in line:
+                    extra.append(line[:200])
+        result["model_questions"] = extra[:5]
+        result["mode"] = generated["mode"]
+        self.use_tool("artifact_write")
+        name = ("blind_review.json" if result["round"] == 1
+                else "blind_review_recheck.json")
+        art = ctx.artifact(self.contract.name, name, result,
+                           {"inputs": ["design document only"],
+                            "tools": ["checks_run"],
+                            "method": "elephant-goldfish"})
+        result["blind_artifact"] = art["id"]
+        if task.inputs.get("blind_gate"):
+            # Final gate before building: a block decision fails this
+            # task, which blocks every dependent maker task.
+            result["acceptance_passed"] = result["decision"] == "pass"
+            result["acceptance_detail"] = (
+                "blind review blocked the build: "
+                + "; ".join(d["detail"] for d in result["defects"][:3]))
+        else:
+            result["acceptance_passed"] = True
+        return result
+
     def run(self, ctx, task: Task) -> dict:
+        if task.inputs.get("blind_review"):
+            return self.run_blind_review(ctx, task)
         self.use_tool("checks_run")
         text = task.inputs.get("text", "")
         checks = dict(task.inputs.get("checks", {}))
@@ -353,6 +484,25 @@ class Reviewer(BaseAgent):
         if "research" in deps:
             checks["research_brief_present"] = bool(
                 deps["research"].get("brief_artifact"))
+            if deps["research"].get("sources"):
+                checks["research_citations_present"] = True
+        if "video" in deps:
+            job = deps["video"].get("job") or {}
+            if job.get("available"):
+                probe = job.get("probe") or {}
+                checks["video_scenes_and_duration"] = bool(
+                    job.get("scene_count", 0) >= 4
+                    and probe.get("duration_s", 0) >= 10)
+        if "blind_recheck" in deps:
+            checks["blind_review_passed"] = (
+                deps["blind_recheck"].get("decision") == "pass")
+        if "ai_features" in deps:
+            pack = deps["ai_features"].get("ai_features") or {}
+            if "build" in deps or "video" in deps:
+                checks["ai_quality_score"] = bool(
+                    (pack.get("quality") or {}).get("score", 0) >= 70)
+            checks["brand_and_content_present"] = bool(
+                pack.get("brand_kit") and pack.get("content_pack"))
         # Concrete UI quality checks on the produced landing page:
         # contrast, heading hierarchy, alt text, control labels, RTL.
         # Blocking findings fail a named check and become annotations,
@@ -413,11 +563,12 @@ class Reviewer(BaseAgent):
             "Write short review notes in Markdown: what was produced, "
             "what looks solid, what is weak or missing, and the single "
             "most important next fix. Base it only on the facts above. "
-            "Do not change the decision and do not invent results.",
+            "Do not change the decision and do not invent results. "
+            + NO_PLACEHOLDER_RULE,
             system=(f"You are the reviewer of a ten agent team. "
                     f"Write in {lang}. Direct and specific."),
             fallback=fallback_notes)
-        notes = generated["text"]
+        notes = sanitize_copy(generated["text"])
         result["mode"] = generated["mode"]
         self.use_tool("artifact_write")
         art = ctx.artifact(self.contract.name, "review_record.json", result,

@@ -35,16 +35,16 @@ const STRINGS = {
   ar: {
     title: "فريق الوكلاء العشرة",
     subtitle: "قولنا عايز إيه، والفريق يشتغل ويرجعلك بالنتيجة هنا",
-    goalPlaceholder: "اكتب هدفك هنا، مثال: جهز حزمة إطلاق منتج تجريبي بصفحة هبوط وفيديو",
+    goalPlaceholder: "اكتب هدفك هنا، مثال: ابن حزمة إطلاق قهوة دارنا المختصة بصفحة هبوط وفيديو",
     send: "ابعت", voice: "اتكلم", listening: "بسمعك، اتكلم دلوقتي",
     voiceUnsupported: "المتصفح ده مش بيدعم الإدخال الصوتي. اكتب هدفك وهيمشي عادي.",
     voiceError: "الصوت ما اتسمعش كويس. جرب تاني أو اكتب الهدف.",
     welcome: "أهلا بيك. اكتب هدفك أو دوس اتكلم وقوله بصوتك، والفريق هيشتغل عليه ويرجعلك بالنتيجة هنا على طول.",
     examplesLabel: "أو جرب هدف جاهز:",
     examples: [
-      "ابن حزمة إطلاق لمنتج تجريبي: خطة، تصميم، صفحة هبوط، فيديو عمودي بترجمة، مراجعة وتكلفة",
-      "جهز صفحة هبوط لخدمة استشارات مع تصميم ومراجعة",
-      "اعمل فيديو عمودي قصير بترجمة لإطلاق منتج جديد",
+      "ابن حزمة إطلاق كاملة لقهوة دارنا المختصة: بن عربي فاخر 250 جرام بسعر 349 جنيه لعشاق القهوة في مصر، بحث بمصادر حقيقية عن القهوة المختصة، نظام تصميم، صفحة هبوط بسعر وأسئلة شائعة، فيديو عمودي 15 ثانية بمشاهد وترجمة، مشهد ثلاثي الأبعاد لعبوة القهوة، مراجعة، ودفتر تكلفة",
+      "جهز صفحة هبوط لقهوة دارنا المختصة مع تصميم ومراجعة وسعر 349 جنيه",
+      "اعمل فيديو عمودي بمشاهد وترجمة لإطلاق قهوة دارنا المختصة في مصر",
     ],
     needGoal: "اكتب الهدف الأول.",
     started: "تمام، بدأنا الشغل على هدفك.",
@@ -60,6 +60,11 @@ const STRINGS = {
     cardVideo: "الفيديو", cardLanding: "صفحة الهبوط",
     cardDesign: "التصميم", cardResearch: "البحث",
     cardPlan: "الخطة والمواصفة", cardReview: "المراجعة",
+    cardDesignBrief: "موجز التصميم", cardBlind: "المراجعة العمياء",
+    blindPass: "عدت: المراجع الأعمى فهم المستند لوحده، والبناء بدأ بعده.",
+    blindBlock: "اتحظرت: المراجع الأعمى لقى عيوب في التصميم، والبناء موقف.",
+    blindDefects: "عيوب التصميم", blindUnanswered: "أسئلة من غير إجابة في المستند",
+    blindFixes: "جولة الإصلاح",
     cardLedger: "التكلفة", card3d: "مشهد 3D", cardFiles: "كل الملفات",
     videoUnavailable: "الفيديو ما طلعش. السبب:",
     reviewApproved: "المراجع وافق على الشغل.",
@@ -107,27 +112,37 @@ const STRINGS = {
     tokensUsed: (n) => `توكن الشهر: ${n}`,
     currentPlan: "باقتك الحالية", upgrade: "اطلب الترقية",
     featureNames: { video: "فيديو", scene3d: "مشهد 3D", voice: "صوت",
-                    research: "بحث بالمصادر", priority: "أولوية" },
+                    research: "بحث بالمصادر", priority: "أولوية",
+                    ai_features: "مزايا الذكاء الاصطناعي",
+                    localization: "ترجمة المحتوى" },
     planLine: (p) => `${p.runs_per_month < 0 ? "تشغيلات من غير حد" : p.runs_per_month + " تشغيل شهريا"}، ميزانية ${p.token_budget_per_run} توكن للتشغيل، حفظ المخرجات ${p.retention_days} يوم`,
     statUsers: "المستخدمون", statPaid: "مستخدمون مدفوعون",
     statRevenue: "إيراد شهري تقديري (جنيه)",
     statRuns: "تشغيلات الشهر", statTokens: "توكن الشهر",
     statCost: "تكلفة الموديل الشهر",
     save: "حفظ", assignPlan: "الباقة",
+    chatH: "المحادثة", goalLabel: "اكتب الهدف", navLabel: "التنقل",
+    aiFeatures: "مزايا الذكاء الاصطناعي: هوية ومحتوى وتسويق",
+    localize: "ترجمة المحتوى", localizeNone: "من غير ترجمة",
+    cardBrand: "هوية البراند", cardContent: "حزمة المحتوى",
+    cardMarketing: "ذكاء التسويق", cardVariants: "بدائل إبداعية",
+    cardQuality: "درجة الجودة", cardNext: "الخطوات الجاية",
+    qualityLine: (score, max) => `الجودة ${score} من ${max}`,
+    upgradeSent: "وصل طلب الترقية للإدارة.",
   },
   en: {
     title: "Ten Agent Team",
     subtitle: "Tell us what you want. The team works and brings the result back here",
-    goalPlaceholder: "Write your goal, for example: prepare a launch package with a landing page and a video",
+    goalPlaceholder: "Write your goal, for example: launch Darna specialty coffee with a landing page and video",
     send: "Send", voice: "Speak", listening: "Listening, speak now",
     voiceUnsupported: "This browser does not support voice input. Typing works fine.",
     voiceError: "We could not hear that clearly. Try again or type the goal.",
     welcome: "Welcome. Type your goal or press Speak and say it, and the team will work on it and bring the result right back here.",
     examplesLabel: "Or try a ready goal:",
     examples: [
-      "Build a launch package for a test product: plan, design, landing page, vertical captioned video, review and cost",
-      "Prepare a landing page for a consulting service with design and review",
-      "Make a short vertical captioned video for a new product launch",
+      "Build a complete launch package for Darna specialty coffee: premium Arabica 250g at EGP 349 for coffee lovers in Egypt, cited research on specialty coffee, design system, landing page with price and FAQ, 15 second scene based vertical video with captions, 3D scene of the coffee bag, review, and cost ledger",
+      "Prepare a landing page for Darna specialty coffee with design, review, and EGP 349 price",
+      "Make a scene based vertical captioned video to launch Darna specialty coffee in Egypt",
     ],
     needGoal: "Write the goal first.",
     started: "Got it, we started working on your goal.",
@@ -143,6 +158,11 @@ const STRINGS = {
     cardVideo: "Video", cardLanding: "Landing page",
     cardDesign: "Design", cardResearch: "Research",
     cardPlan: "Plan and specification", cardReview: "Review",
+    cardDesignBrief: "Design brief", cardBlind: "Blind review",
+    blindPass: "Passed: the blind reviewer understood the document alone, then building started.",
+    blindBlock: "Blocked: the blind reviewer found design defects, building stopped.",
+    blindDefects: "Design defects", blindUnanswered: "Questions the document could not answer",
+    blindFixes: "Fix round",
     cardLedger: "Cost", card3d: "3D scene", cardFiles: "All files",
     videoUnavailable: "No video was produced. Reason:",
     reviewApproved: "The reviewer approved the work.",
@@ -190,17 +210,30 @@ const STRINGS = {
     tokensUsed: (n) => `Tokens this month: ${n}`,
     currentPlan: "Your current plan", upgrade: "Request upgrade",
     featureNames: { video: "Video", scene3d: "3D scene", voice: "Voice",
-                    research: "Cited research", priority: "Priority" },
+                    research: "Cited research", priority: "Priority",
+                    ai_features: "AI features",
+                    localization: "Localization" },
     planLine: (p) => `${p.runs_per_month < 0 ? "Unlimited runs" : p.runs_per_month + " runs per month"}, ${p.token_budget_per_run} token budget per run, ${p.retention_days} day artifact retention`,
     statUsers: "Users", statPaid: "Paid users",
     statRevenue: "Estimated monthly revenue (EGP)",
     statRuns: "Runs this month", statTokens: "Tokens this month",
     statCost: "Model cost this month",
     save: "Save", assignPlan: "Plan",
+    chatH: "Conversation", goalLabel: "Write your goal",
+    navLabel: "Navigation",
+    aiFeatures: "AI features: brand, content, marketing",
+    localize: "Localize content", localizeNone: "No translation",
+    cardBrand: "Brand kit", cardContent: "Content pack",
+    cardMarketing: "Marketing intelligence",
+    cardVariants: "Creative variants", cardQuality: "Quality score",
+    cardNext: "Next actions",
+    qualityLine: (score, max) => `Quality ${score} of ${max}`,
+    upgradeSent: "Upgrade request sent to the admin.",
   },
 };
 
-let lang = "ar";
+let lang = localStorage.getItem("ten-agent-lang") || "en";
+if (!STRINGS[lang]) lang = "en";
 let currentRun = null;
 let pollTimer = null;
 let agentsCache = [];
@@ -224,7 +257,7 @@ async function api(path, options) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const err = new Error(data.error_ar || data.error || res.statusText);
+    const err = new Error(lang === "ar" ? (data.error_ar || data.error) : (data.error_en || data.error || data.error_ar) || res.statusText);
     err.data = data;
     throw err;
   }
@@ -246,6 +279,7 @@ function renderExamples() {
   const s = STRINGS[lang];
   const box = $("examples");
   if (!box || box.dataset.done) return;
+  box.dataset.lang = lang;
   box.innerHTML = `<p class="muted examples-label">${esc(s.examplesLabel)}</p>` +
     s.examples.map((goal) =>
       `<button type="button" class="example-chip">${esc(goal)}</button>`
@@ -420,6 +454,45 @@ async function renderResultCards(data) {
       fileLinks(sceneManifest) + (scene ? fileLinks(scene) : "")));
   }
 
+  const briefArt = byName("design_brief_fixed.md") || byName("design_brief.md");
+  if (briefArt) {
+    cards.push(resultCard(s.cardDesignBrief,
+      `<p class="excerpt">${esc(plainExcerpt(await artifactText(briefArt)))}</p>` +
+      fileLinks(briefArt)));
+  }
+
+  const blindArt = byName("blind_review_recheck.json") || byName("blind_review.json");
+  if (blindArt) {
+    let body = "";
+    try {
+      const blind = JSON.parse(await artifactText(blindArt));
+      body += `<p><strong>${esc(blind.decision === "pass" ? s.blindPass : s.blindBlock)}</strong></p>`;
+      const questions = blind.questions || [];
+      body += `<ul class="list">${questions.map((q) =>
+        `<li><span>${esc(q.answered ? "✓" : "✗")} ${esc(q.question)}</span></li>`).join("")}</ul>`;
+      if ((blind.unanswered || []).length) {
+        body += `<p><strong>${esc(s.blindUnanswered)}:</strong></p>` +
+          `<ul class="list">${blind.unanswered.map((u) =>
+            `<li><span>${esc(u)}</span></li>`).join("")}</ul>`;
+      }
+      if ((blind.defects || []).length) {
+        body += `<p><strong>${esc(s.blindDefects)}:</strong></p>` +
+          `<ul class="list">${blind.defects.map((d) =>
+            `<li><span>${esc(d.detail)} ${esc(d.fix)}</span></li>`).join("")}</ul>`;
+      }
+      if ((blind.misunderstandings || []).length) {
+        body += `<ul class="list">${blind.misunderstandings.map((m) =>
+          `<li><span>${esc(m)}</span></li>`).join("")}</ul>`;
+      }
+      const firstBlind = byName("blind_review.json");
+      if (firstBlind && firstBlind.id !== blindArt.id) {
+        body += `<p class="muted">${esc(s.blindFixes)}: ${esc(firstBlind.name)}</p>` +
+          fileLinks(firstBlind);
+      }
+    } catch (e) { /* card still links the file */ }
+    cards.push(resultCard(s.cardBlind, body + fileLinks(blindArt)));
+  }
+
   const review = byName("review_record.json");
   if (review) {
     let line = "";
@@ -444,6 +517,61 @@ async function renderResultCards(data) {
     cards.push(resultCard(s.cardLedger,
       `<p>${esc(s.ledgerLine(ledger.total_tokens, ledger.cost))}</p>` +
       (ledgerArt ? fileLinks(ledgerArt) : "")));
+  }
+
+  const aiArt = byName("ai_features.json");
+  if (aiArt) {
+    try {
+      const pack = JSON.parse(await artifactText(aiArt));
+      const brand = pack.brand_kit || {};
+      cards.push(resultCard(s.cardBrand,
+        `<p><strong>${esc(pack.product || "")}</strong></p>` +
+        `<p>${esc(brand.tagline || "")}</p>` +
+        `<p class="muted">${esc((brand.name_options || []).join(", "))}</p>` +
+        `<p>${esc(brand.voice || "")}</p>` +
+        `<p class="muted">${esc(brand.palette_rationale || "")}</p>` +
+        fileLinks(aiArt)));
+      const content = pack.content_pack || {};
+      const captions = content.captions || {};
+      cards.push(resultCard(s.cardContent,
+        Object.entries(captions).map(([platform, caption]) =>
+          `<p><strong>${esc(platform)}:</strong> ${esc(caption)}</p>`
+        ).join("") +
+        `<p class="muted">${esc((content.hashtags || []).join(" "))}</p>` +
+        `<p>${esc((content.hooks || []).join(" | "))}</p>` +
+        `<ul class="list">${(content.calendar_7_days || []).map((d) =>
+          `<li><span>Day ${esc(d.day)}: ${esc(d.post)}</span></li>`
+        ).join("")}</ul>` + fileLinks(aiArt)));
+      const marketing = pack.marketing_intelligence || {};
+      cards.push(resultCard(s.cardMarketing,
+        `<p>${esc(marketing.positioning || "")}</p>` +
+        `<p class="muted">${esc(marketing.pricing_suggestion || "")}</p>` +
+        `<p><strong>SEO:</strong> ${esc(marketing.seo_title || "")}</p>` +
+        `<p class="muted">${esc(marketing.seo_meta || "")}</p>` +
+        `<p>${esc((marketing.keywords || []).join(", "))}</p>` +
+        fileLinks(aiArt)));
+      const variants = pack.variants || {};
+      cards.push(resultCard(s.cardVariants,
+        `<ul class="list">${(variants.headlines || []).map((h) =>
+          `<li><span>${esc(h)}</span></li>`).join("")}</ul>` +
+        `<p>${esc((variants.video_hooks || []).join(" | "))}</p>` +
+        `<p>${esc((variants.ctas || []).join(" | "))}</p>` +
+        `<p class="muted">${esc(variants.recommended || "")}</p>` +
+        fileLinks(aiArt)));
+      const quality = pack.quality || {};
+      cards.push(resultCard(s.cardQuality,
+        `<p><strong>${esc(s.qualityLine(quality.score ?? 0,
+          quality.max ?? 100))}</strong></p>` +
+        `<ul class="list">${Object.entries(quality.breakdown || {})
+          .map(([key, item]) =>
+            `<li><span>${esc(key)}</span><span>${esc(item.earned)} / ${esc(item.max)}</span></li>`)
+          .join("")}</ul>` + fileLinks(aiArt)));
+      cards.push(resultCard(s.cardNext,
+        `<ul class="list">${(pack.next_actions || []).map((a) =>
+          `<li><span>${esc(a)}</span></li>`).join("")}</ul>` +
+        `<p class="muted">${esc((pack.risks || []).join(" "))}</p>` +
+        fileLinks(aiArt)));
+    } catch (e) { /* files card still links the pack */ }
   }
 
   if (artifacts.length) {
@@ -565,7 +693,7 @@ function progressText(data) {
   const done = tasks.filter((t) => t.status === "done").length;
   const running = tasks.filter((t) => t.status === "running")
     .map((t) => STAGES[lang][t.agent] || t.agent);
-  const stages = running.length ? running.join("، ") + "." : "";
+  const stages = running.length ? running.join(lang === "ar" ? "، " : ", ") + "." : "";
   return s.working(done, tasks.length, stages);
 }
 
@@ -645,7 +773,11 @@ async function sendGoal() {
   try {
     const data = await api("/api/runs", {
       method: "POST",
-      body: JSON.stringify({ goal, budget_tokens: Number($("budget").value) }),
+      body: JSON.stringify({
+        goal, budget_tokens: Number($("budget").value),
+        ai_features: $("ai-features").checked,
+        localize_to: $("localize-to").value,
+      }),
     });
     if (data.run_id) watch(data.run_id);
   } catch (e) {
@@ -717,10 +849,25 @@ function applyLang() {
   $("t-budget-label").textContent = s.budgetLabel;
   $("acceptance-btn").textContent = s.acceptance;
   $("lang-btn").textContent = s.langBtn;
+  $("chat-h").textContent = s.chatH;
+  $("t-goal-label").textContent = s.goalLabel;
+  $("main-nav").setAttribute("aria-label", s.navLabel);
+  $("t-ai-features").textContent = s.aiFeatures;
+  $("t-localize").textContent = s.localize;
+  $("t-localize-none").textContent = s.localizeNone;
+  document.title = s.title;
+  const welcome = document.querySelector(".bubble.welcome");
+  if (welcome) welcome.textContent = s.welcome;
+  if (!$("examples").dataset.done) renderExamples();
   renderAgents({});
-  renderExamples();
   loadModelStatus();
-  if (currentRun) refreshRun();
+  applyAuthState();
+  if (!$("account-card").hidden) loadAccount();
+  if (!$("admin-card").hidden) loadAdmin();
+  if (currentRun) {
+    resultRenderedFor = null;
+    refreshRun();
+  }
 }
 
 $("composer").addEventListener("submit", (event) => {
@@ -746,6 +893,7 @@ $("resume-btn").addEventListener("click", () => control("resume"));
 $("cancel-btn").addEventListener("click", () => control("cancel"));
 $("lang-btn").addEventListener("click", () => {
   lang = lang === "ar" ? "en" : "ar";
+  localStorage.setItem("ten-agent-lang", lang);
   applyLang();
 });
 
@@ -831,7 +979,7 @@ function planCard(plan, currentCode) {
   const name = lang === "ar" ? plan.name_ar : plan.name_en;
   const features = Object.entries(plan.features || {})
     .filter(([, on]) => on)
-    .map(([key]) => s.featureNames[key] || key).join("، ");
+    .map(([key]) => s.featureNames[key] || key).join(lang === "ar" ? "، " : ", ");
   const current = plan.code === currentCode;
   return `<article class="plan-card${current ? " current" : ""}">
     <h4>${esc(name)}</h4>
@@ -871,7 +1019,7 @@ async function loadAccount() {
           method: "POST",
           body: JSON.stringify({ plan_code: b.dataset.upgrade }),
         });
-        b.textContent = res.message_ar || "OK";
+        b.textContent = (lang === "ar" ? res.message_ar : res.message_en) || s.upgradeSent;
         b.disabled = true;
       }));
   } catch (e) {
@@ -1001,7 +1149,7 @@ $("nav-admin").addEventListener("click", () => showPanel("admin"));
 
 applyLang();
 setupVoice();
-addBubble("team", STRINGS[lang].welcome);
+addBubble("team welcome", STRINGS[lang].welcome);
 loadMe().then(() => {
   if (currentUser) loadAgents();
 });

@@ -11,6 +11,71 @@ from html.parser import HTMLParser
 
 _HEX = re.compile(r"#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b")
 
+# Placeholder copy must never reach a user. Small local models love
+# fill-in markers such as [أدخل اسم المنتج هنا] or [Your product name].
+# Defense in depth: prompts forbid them, this sanitizer cleans them in
+# code, and the landing check blocks approval if any survive.
+NO_PLACEHOLDER_RULE = (
+    "Never output placeholder text: no bracketed fill-ins like "
+    "[product name] or [أدخل اسم المنتج هنا], no TODO, no TBD, no "
+    "lorem ipsum, and no instructions telling the reader to fill "
+    "anything in. If a name is unknown, invent a clear generic name "
+    "from the goal or use a natural generic phrase. Write final copy "
+    "that can ship as is.")
+
+_FILL_IN_WORDS = (
+    r"أدخل|ادخل|اكتب|ضع|اسم المنتج|اسم الشركة|هنا|insert|enter|"
+    r"your|product name|company name|here|placeholder|todo|tbd|"
+    r"lorem|xxx|name goes")
+_PLACEHOLDER_PATTERNS = (
+    # Bracketed or braced fill-ins mentioning a fill-in word.
+    re.compile(r"[\[{][^\]}\n:;]{0,80}?(?:" + _FILL_IN_WORDS +
+               r")[^\]}\n:;]{0,80}?[\]}]", re.IGNORECASE),
+    # Bracketed Arabic phrase: citations like [S1] never contain Arabic.
+    re.compile(r"\[[^\]\n]*[\u0600-\u06ff][^\]\n]*\]"),
+    # Bracketed multi-word English phrase, e.g. [Product Name Here].
+    re.compile(r"\[[A-Za-z][A-Za-z ]{2,60}\]"),
+    re.compile(r"(?i)\b(?:todo|tbd|fixme|lorem ipsum|placeholder)\b"
+               r"[:\s]*[^\n.!?]*"),
+    re.compile(r"(?:أدخل|ادخل)\s+[^\n.!?،]{0,40}"),
+    re.compile(r"اسم المنتج هنا|اسم الشركة هنا"),
+    re.compile(r"(?i)\b(?:your product name|insert here|enter your|"
+               r"product name here)\b[^\n.!?]*"),
+)
+
+
+def find_placeholders(text: str) -> list:
+    """Return placeholder snippets found in text, in order, deduped."""
+    found = []
+    for pattern in _PLACEHOLDER_PATTERNS:
+        for match in pattern.finditer(text or ""):
+            snippet = match.group(0).strip()
+            if snippet and snippet not in found:
+                found.append(snippet)
+    return found
+
+
+def sanitize_copy(text: str, generic: str = "") -> str:
+    """Remove placeholder markers, keeping natural readable copy.
+
+    Bracketed fill-ins become a generic phrase (منتجنا or our product,
+    chosen from the surrounding language unless generic is given).
+    TODO style fragments are dropped. Whitespace is tidied.
+    """
+    cleaned = text or ""
+    if not generic:
+        generic = ("منتجنا" if any("\u0600" <= ch <= "\u06ff"
+                                   for ch in cleaned)
+                   else "our product")
+    for pattern in _PLACEHOLDER_PATTERNS[:3]:
+        cleaned = pattern.sub(generic, cleaned)
+    for pattern in _PLACEHOLDER_PATTERNS[3:]:
+        cleaned = pattern.sub("", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\s+([.!?،,:;])", r"\1", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip(" \t\n-،,:;")
+
 
 def _rgb(color: str):
     match = _HEX.search(color or "")
@@ -220,6 +285,12 @@ def check_landing_html(html_text: str, tokens: dict | None = None) -> list:
                             re.DOTALL | re.IGNORECASE)
     style = style_match.group(1) if style_match else ""
     visible_text = " ".join(parser.text_parts)
+    for snippet in find_placeholders(visible_text + " " + parser.title):
+        findings.append(_finding(
+            "placeholder_copy", "high",
+            f"Placeholder text is visible on the page: \"{snippet[:80]}\".",
+            "Replace it with final copy. If the name is unknown, use a "
+            "clear generic name from the goal, never a fill-in marker."))
     arabic = any("\u0600" <= ch <= "\u06ff" for ch in visible_text)
     lang = (parser.html_attrs.get("lang") or "").lower()
     direction = (parser.html_attrs.get("dir") or "").lower()
@@ -286,6 +357,13 @@ def check_landing_html(html_text: str, tokens: dict | None = None) -> list:
                 "control_label", "high",
                 f"A {tag} element has no visible text or aria-label.",
                 "Give every button and link a clear accessible label."))
+    for section in ("hero", "benefits", "how", "price", "faq", "cta"):
+        if f'data-section="{section}"' not in (html_text or ""):
+            findings.append(_finding(
+                "landing_section", "high",
+                f"Landing page is missing the {section} section.",
+                f"Add a {section} section so the page reads like a "
+                "real product page."))
     body = _css_rule(style, "body")
     button = _css_rule(style, "button")
     colors = (tokens or {}).get("color") or {}

@@ -70,9 +70,11 @@ class App:
         return {"status": "starting"}
 
     def start_goal(self, goal: str, budget: int,
-                   user_id: str | None = None) -> dict:
+                   user_id: str | None = None,
+                   constraints: dict | None = None) -> dict:
         return self._start(
             lambda holder: run_goal(self.store, goal, budget,
+                                    constraints=constraints,
                                     ctx_holder=holder, user_id=user_id))
 
     def start_acceptance(self, budget: int) -> dict:
@@ -470,7 +472,10 @@ def make_handler(app: App):
                 self._json(200, {
                     "ok": True,
                     "message_ar": "وصل طلب الترقية للإدارة. الدفع الإلكتروني "
-                                  "لسه مش موصول، الإدارة هتفعلك الباقة."})
+                                  "لسه مش موصول، الإدارة هتفعلك الباقة.",
+                    "message_en": "Upgrade request sent to the admin. "
+                                  "Online payment is not connected yet, "
+                                  "the admin will activate your plan."})
             elif path == "/api/runs":
                 goal = str(body.get("goal", "")).strip()
                 if not goal:
@@ -479,15 +484,41 @@ def make_handler(app: App):
                     return
                 plan = store.get_plan(user["plan_code"]) or {}
                 budget = int(body.get("budget_tokens", 200000))
+                want_ai = body.get("ai_features", True) is not False
+                localize_to = str(body.get("localize_to", "") or "")
+                if localize_to not in ("", "ar", "en"):
+                    localize_to = ""
                 if user["role"] != "admin":
                     usage = store.usage_this_period(user["id"])
                     gate = check_run_allowed(
                         plan, route_goal(goal)["agents"], usage["runs"],
                         store.list_plans())
+                    features = plan.get("features") or {}
+                    if gate["allowed"] and want_ai and not features.get("ai_features"):
+                        gate = {"allowed": False, "code": "feature",
+                                "reason_ar": "مزايا الذكاء الاصطناعي "
+                                             "متاحة من الباقة الفضية. "
+                                             "رقى باقتك أو شيل علامة "
+                                             "مزايا الذكاء الاصطناعي.",
+                                "reason_en": "AI features unlock on "
+                                             "the Silver plan. Upgrade "
+                                             "your plan or untick AI "
+                                             "features.",
+                                "upgrade_to": "silver"}
+                    elif gate["allowed"] and localize_to and not features.get("localization"):
+                        gate = {"allowed": False, "code": "feature",
+                                "reason_ar": "ترجمة المحتوى متاحة من "
+                                             "الباقة الذهبية. رقى باقتك.",
+                                "reason_en": "Localization unlocks on "
+                                             "the Gold plan. Upgrade "
+                                             "your plan.",
+                                "upgrade_to": "gold"}
                     if not gate["allowed"]:
                         self._json(403, {
-                            "error": "plan limit", "code": gate["code"],
+                            "error": gate.get("reason_en", "plan limit"),
+                            "code": gate["code"],
                             "error_ar": gate["reason_ar"],
+                            "error_en": gate.get("reason_en", ""),
                             "upgrade_to": gate.get("upgrade_to"),
                             "plan": plan})
                         return
@@ -495,7 +526,9 @@ def make_handler(app: App):
                                  plan.get("token_budget_per_run", budget))
                 self._json(202, app.start_goal(
                     goal, budget,
-                    user_id=None if user["id"] == "operator" else user["id"]))
+                    user_id=None if user["id"] == "operator" else user["id"],
+                    constraints={"ai_features": want_ai,
+                                 "localize_to": localize_to}))
             elif path == "/api/acceptance":
                 if user["role"] != "admin":
                     self._json(403, {"error": "admin only",

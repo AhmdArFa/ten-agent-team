@@ -9,13 +9,16 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .mcp import MCPError, MCPRegistry
+from .websearch import (WebSearchUnavailable, builtin_status,
+                        public_search)
 
 # Live research adapter for the Researcher agent. Original code, no
 # copied implementation. Source priority:
 #   1. Agent-Reach CLI, only when the operator installed it AND enabled
 #      it (TEAM_AGENT_REACH_ENABLE=1). Read only public web research.
-#   2. A read only MCP search tool the operator configured.
-#   3. Honest abstention. The researcher never invents sources.
+#   2. A read only MCP search tool (the bundled server by default).
+#   3. Built in public web research (Bing RSS and Wikipedia), no keys.
+#   4. Honest abstention only when the network truly fails.
 # Hard rules: no LinkedIn, no cookies, no logged in platform access,
 # public sources only. Sources from blocked domains are dropped.
 
@@ -217,10 +220,16 @@ def live_research(query: str, registry: MCPRegistry | None = None,
             errors.append("MCP search returned no usable public sources.")
         except ResearchUnavailable as e:
             errors.append(str(e))
-    if not errors:
-        errors.append(
-            "No live research source is configured: Agent-Reach is not "
-            "installed and enabled, and no MCP search tool is configured.")
+    try:
+        sources = _clean_sources(public_search(query), "builtin-web")
+        if sources:
+            return {"sources": sources, "origin": "builtin-web",
+                    "detail": f"{len(sources)} public sources from "
+                              "built in web research (Bing RSS and "
+                              "Wikipedia)."}
+        errors.append("Built in web research returned no usable sources.")
+    except WebSearchUnavailable as e:
+        errors.append(str(e))
     return {"sources": [], "origin": "", "detail": " ".join(errors)}
 
 
@@ -238,11 +247,10 @@ def research_status(registry: MCPRegistry | None = None) -> dict:
                     "source": f"mcp:{tool['server']}/{tool['name']}",
                     "detail": "Read only MCP search tool is configured.",
                     "hint": ""}
-        return {"available": False, "source": "",
-                "detail": "MCP servers are configured but none offers a "
-                          "read only search tool.",
-                "hint": reach["hint"]}
+    builtin = builtin_status()
+    if builtin["available"]:
+        return {"available": True, "source": "builtin-web",
+                "detail": builtin["detail"], "hint": ""}
     return {"available": False, "source": "",
-            "detail": "No live research source configured. The "
-                      "researcher abstains without provided sources.",
-            "hint": reach["hint"]}
+            "detail": builtin["detail"],
+            "hint": builtin["hint"] or reach["hint"]}

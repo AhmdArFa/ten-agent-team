@@ -117,6 +117,27 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
         Task(id="design", title="Design system and tokens", agent="designer",
              deps=["plan"], inputs={"brief": goal}),
     ]
+    # Elephant-Goldfish design gate: full-context brief, blind review
+    # from the document alone, fix round, blind recheck. Maker tasks
+    # depend on the recheck, so a block decision stops the build.
+    tasks.append(Task(
+        id="design_brief", title="Design brief, no implementation",
+        agent="project_manager", deps=["research", "design"],
+        inputs={"goal": goal, "design_brief": True}))
+    tasks.append(Task(
+        id="blind_review", title="Blind review of the design document",
+        agent="reviewer", deps=["design_brief"],
+        inputs={"blind_review": True, "blind_round": 1}))
+    tasks.append(Task(
+        id="design_fix", title="Fix design defects from blind review",
+        agent="project_manager",
+        deps=["blind_review", "design_brief", "research"],
+        inputs={"goal": goal, "design_fix": True}))
+    tasks.append(Task(
+        id="blind_recheck", title="Blind recheck, pass or block the build",
+        agent="reviewer", deps=["design_fix"], max_retries=0,
+        inputs={"blind_review": True, "blind_round": 2,
+                "blind_gate": True}))
     maker_ids = []
     if "hands" in routed:
         hands_inputs = {"title": constraints.get("title", goal),
@@ -125,7 +146,7 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
             hands_inputs["openapi"] = constraints["openapi"]
         tasks.append(Task(
             id="build", title="Build in sandbox with tests", agent="hands",
-            deps=["design"], inputs=hands_inputs))
+            deps=["design", "blind_recheck"], inputs=hands_inputs))
         maker_ids.append("build")
     if "video_editor" in routed:
         video_inputs = {"goal": goal}
@@ -133,16 +154,26 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
             video_inputs["captions"] = constraints["captions"]
         tasks.append(Task(
             id="video", title="Vertical video export with captions",
-            agent="video_editor", deps=["plan"], inputs=video_inputs))
+            agent="video_editor", deps=["plan", "blind_recheck"],
+            inputs=video_inputs))
         maker_ids.append("video")
     if "artist_3d" in routed:
         tasks.append(Task(
             id="scene3d", title="3D scene script and manifest",
-            agent="artist_3d", deps=["plan"], inputs={"brief": goal}))
+            agent="artist_3d", deps=["plan", "blind_recheck"],
+            inputs={"brief": goal}))
         maker_ids.append("scene3d")
+    ai_deps = ["research", "design"] + maker_ids
+    if constraints.get("ai_features", True):
+        tasks.append(Task(
+            id="ai_features", title="AI brand, content, and marketing pack",
+            agent="hands", deps=list(ai_deps),
+            inputs={"goal": goal, "ai_features": True,
+                    "localize_to": constraints.get("localize_to", "")}))
+        maker_ids.append("ai_features")
     tasks.append(Task(
         id="review", title="Review the plan and outputs", agent="reviewer",
-        deps=["research", "design"] + maker_ids,
+        deps=["research", "design", "blind_recheck"] + maker_ids,
         inputs={"goal": goal, "text": goal,
                 "checks": {"plan_present": True}}))
     tail_deps = ["review"]
@@ -178,14 +209,21 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
 
 def run_acceptance(store, budget_tokens: int = 200000, provider=None,
                    ctx_holder: dict | None = None) -> dict:
-    """Full acceptance scenario. Template mode, no network, fictional product.
+    """Full acceptance scenario. Template mode, no network.
+
+    Real product demo: Darna specialty coffee, 250g at EGP 349.
+    Research uses fixture sources so acceptance stays deterministic;
+    normal goal runs use live public research by default.
 
     Acceptance always runs in template mode unless a provider is passed
     explicitly, so it stays deterministic even on a machine where a
     real model is connected for normal goal runs.
     """
-    goal = ("Build a small product launch package for a fictional test product "
-            "called Nimbus Bottle. Test run only.")
+    goal = ("Build a complete launch package for Darna specialty "
+            "coffee: premium Arabica 250g at EGP 349 for coffee lovers "
+            "in Egypt, with cited research, design, landing page with "
+            "price and FAQ, scene based vertical video, review, and "
+            "cost ledger.")
     run_id = store.create_run(goal, budget_tokens)
     ctx = RunContext(store, run_id, budget_tokens,
                      provider=provider or TemplateProvider(
@@ -199,7 +237,7 @@ def run_acceptance(store, budget_tokens: int = 200000, provider=None,
     # 1. Project Manager: questions, spec, task graph
     pm_task = Task(id="plan", title="Plan and specification",
                    agent="project_manager",
-                   inputs={"goal": "launch package",
+                   inputs={"goal": goal,
                            "constraints": {"budget_tokens": budget_tokens}})
     pm_out = agents["project_manager"].run(ctx, pm_task)
     store.save_task(run_id, pm_task)
@@ -209,26 +247,73 @@ def run_acceptance(store, budget_tokens: int = 200000, provider=None,
         id="research", title="Cited research brief", agent="researcher",
         inputs={
             "questions": [
-                "Do launch packages with a landing page and vertical video convert better?",
-                "What is the exact market size of Nimbus Bottle in 2030?",
+                "What makes specialty coffee different from commercial coffee?",
+                "What is the exact market size of Darna coffee in 2030?",
             ],
             "sources": sources,
-            "claims": ["Nimbus Bottle is guaranteed number one worldwide"],
+            "claims": ["Darna coffee is guaranteed number one worldwide"],
         })
     research_out = agents["researcher"].run(ctx, research_task)
     store.save_task(run_id, research_task)
 
     # 3. Designer
     design_task = Task(id="design", title="Design system", agent="designer",
-                       inputs={"brief": "calm operator product launch page",
+                       inputs={"brief": "Darna specialty coffee launch page, warm premium",
                                "observed_colors": ["#0e7c7b", "#a855f7"]})
     design_out = agents["designer"].run(ctx, design_task)
     store.save_task(run_id, design_task)
 
+    # 3b. Elephant-Goldfish gate: brief, blind review, defective doc
+    # blocks, fix round repairs, blind recheck passes. Only then build.
+    from .elephant_goldfish import blind_review as _blind
+    from .elephant_goldfish import fix_design_brief as _fix
+    brief_task = Task(
+        id="design_brief", title="Design brief, no implementation",
+        agent="project_manager",
+        inputs={"goal": goal, "design_brief": True,
+                "_deps": {"research": research_out,
+                          "design": design_out}})
+    brief_out = agents["project_manager"].run(ctx, brief_task)
+    store.save_task(run_id, brief_task)
+    blind_task = Task(
+        id="blind_review", title="Blind review of the design document",
+        agent="reviewer",
+        inputs={"blind_review": True, "blind_round": 1,
+                "_deps": {"design_brief": brief_out}})
+    blind_out = agents["reviewer"].run(ctx, blind_task)
+    store.save_task(run_id, blind_task)
+    defective_doc = "# Design brief\n\n## Product\nSomething nice somehow.\n"
+    defective_review = _blind(defective_doc)
+    repaired_doc = _fix(defective_doc, defective_review["defects"],
+                        goal, research_out.get("sources"))
+    repaired_review = _blind(repaired_doc)
+    ctx.artifact("reviewer", "blind_review_defective_proof.json",
+                 {"defective": defective_review,
+                  "repaired_decision": repaired_review["decision"]},
+                 {"inputs": ["design document only"],
+                  "method": "elephant-goldfish"})
+    fix_task = Task(
+        id="design_fix", title="Fix design defects from blind review",
+        agent="project_manager",
+        inputs={"goal": goal, "design_fix": True,
+                "_deps": {"blind_review": blind_out,
+                          "design_brief": brief_out,
+                          "research": research_out}})
+    fix_out = agents["project_manager"].run(ctx, fix_task)
+    store.save_task(run_id, fix_task)
+    recheck_task = Task(
+        id="blind_recheck", title="Blind recheck, pass or block the build",
+        agent="reviewer",
+        inputs={"blind_review": True, "blind_round": 2,
+                "blind_gate": True,
+                "_deps": {"design_fix": fix_out}})
+    recheck_out = agents["reviewer"].run(ctx, recheck_task)
+    store.save_task(run_id, recheck_task)
+
     # 4. Hands: scaffold plus tests plus wrapper generation
     hands_task = Task(id="build", title="Scaffold landing page and wrapper",
                       agent="hands",
-                      inputs={"title": "Nimbus Bottle (test product)",
+                      inputs={"title": "Darna Specialty Coffee", "goal": goal,
                               "accent": design_out["tokens"]["color"]["accent"],
                               "openapi": openapi})
     hands_out = agents["hands"].run(ctx, hands_task)
@@ -246,9 +331,9 @@ def run_acceptance(store, budget_tokens: int = 200000, provider=None,
     # 5. Video Editor and 6. 3D Artist, in parallel through the orchestrator
     media_tasks = [
         Task(id="video", title="Vertical teaser export", agent="video_editor",
-             inputs={"captions": ["Nimbus Bottle", "Ten agents. One goal."]}),
+             inputs={"goal": goal}),
         Task(id="scene3d", title="3D scene script and manifest", agent="artist_3d",
-             inputs={"brief": "Nimbus Bottle product on a pedestal, studio light"}),
+             inputs={"brief": "Darna coffee bag on a pedestal, studio light"}),
     ]
     media_summary = Orchestrator(ctx, agents).execute(media_tasks)
     video_out = media_tasks[0].output
@@ -355,6 +440,15 @@ def run_acceptance(store, budget_tokens: int = 200000, provider=None,
         "context_pack_dropped_irrelevant": any(
             d["name"] == "unrelated_notes"
             for d in account_out["context_pack"]["dropped"]),
+        "design_brief_written": bool(brief_out.get("design_brief")),
+        "blind_review_passes_good_doc": blind_out["decision"] == "pass",
+        "blind_review_blocks_defective_doc":
+            defective_review["decision"] == "block"
+            and len(defective_review["defects"]) >= 5,
+        "fix_round_repairs_defects":
+            repaired_review["decision"] == "pass",
+        "blind_recheck_passes_before_build":
+            recheck_out["decision"] == "pass",
     }
     passed = all(checks.values())
     status = "done" if passed else "failed"
