@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 import re
 
-from ..models import AgentContract, BudgetExceeded, Task, estimate_tokens
+from ..models import (AgentContract, BudgetExceeded, Task, estimate_tokens,
+                      goal_language, language_name)
 from ..runtime import BaseAgent
 
 
@@ -84,16 +85,37 @@ class ProjectManager(BaseAgent):
         self.use_tool("model")
         goal = task.inputs.get("goal", "")
         constraints = task.inputs.get("constraints", {})
-        ctx.model_call(self.contract.name, f"Plan this goal: {goal}")
         questions = self.clarifying_questions(goal, constraints)
-        spec = self.spec(goal, constraints, questions)
+        template_spec = self.spec(goal, constraints, questions)
         graph = self.task_graph(goal)
+        lang = language_name(goal_language(goal))
+        generated = ctx.generate(
+            self.contract.name,
+            f"Goal: {goal}\n"
+            f"Constraints: {json.dumps(constraints, ensure_ascii=False)}\n"
+            f"Open questions: {questions}\n\n"
+            "Write the specification in Markdown with these sections: "
+            "Goal, Scope, Non goals, Deliverables, Task breakdown "
+            "(one line per task with the owning role), Acceptance "
+            "criteria. Be concrete about this goal. Do not invent "
+            "numbers, prices, deadlines, or facts that are not in the "
+            "goal. No publishing, sending, or spending without approval.",
+            system=(f"You are the project manager of a ten agent team. "
+                    f"Write in {lang}. Short, concrete, no filler."),
+            fallback=template_spec)
+        spec = generated["text"]
+        if generated["mode"] == "template":
+            spec = ("<!-- Template mode: no model connected, this spec "
+                    "comes from code templates. -->\n" + spec)
         self.use_tool("artifact_write")
         art = ctx.artifact(self.contract.name, "spec.md", spec,
-                           {"inputs": ["goal"], "tools": ["model"]})
+                           {"inputs": ["goal"], "tools": ["model"],
+                            "mode": generated["mode"],
+                            "model": generated["model"]})
         ctx.artifact(self.contract.name, "task_graph.json", graph,
                      {"inputs": ["spec.md"]})
         return {"questions": questions, "spec_artifact": art["id"],
+                "spec": spec, "mode": generated["mode"],
                 "tasks": graph, "acceptance_passed": bool(spec and graph)}
 
 
@@ -163,12 +185,56 @@ class Researcher(BaseAgent):
         claims = task.inputs.get("claims", [])
         result = self.brief(questions, sources)
         result["flagged"] = self.flag_unsupported(claims, sources)
+        mode = "template"
+        model_name = ""
+        if sources:
+            # Synthesis only from the provided sources. Without sources
+            # the researcher abstains and the model is not even called,
+            # so it can never fill the gap with invented evidence.
+            self.use_tool("model")
+            source_block = "\n".join(
+                f"[S{i}] {s.get('title', 'untitled')} "
+                f"({s.get('date', 'undated')}, {s.get('url', 'no url')}): "
+                f"{s.get('text', '')}"
+                for i, s in enumerate(sources, start=1))
+            lang = language_name(goal_language(
+                task.inputs.get("goal", "") or " ".join(questions)))
+            generated = ctx.generate(
+                self.contract.name,
+                f"Questions:\n" + "\n".join(f"- {q}" for q in questions)
+                + f"\n\nSources:\n{source_block}\n\n"
+                "Write a short research brief in Markdown answering only "
+                "what these sources support. Every factual claim must end "
+                "with its citation like [S1]. If a question is not "
+                "answered by the sources, write an explicit abstention "
+                "for it. Never add facts, numbers, or sources that are "
+                "not listed above.",
+                system=(f"You are the researcher of a ten agent team. "
+                        f"Write in {lang}. Citations or abstention, "
+                        "nothing else."),
+                fallback=result["brief"])
+            # Only accept model text that actually cites. A synthesis
+            # without citations is discarded for the deterministic brief.
+            if generated["mode"] == "model" and "[S" in generated["text"]:
+                sources_list = "\n".join(
+                    f"- [S{i}] {s.get('title', '')} ({s.get('date', '')}) "
+                    f"{s.get('url', '')}"
+                    for i, s in enumerate(sources, start=1))
+                result["brief"] = (generated["text"].rstrip()
+                                   + "\n\n## Sources\n" + sources_list + "\n")
+                mode = "model"
+                model_name = generated["model"]
+            elif generated["mode"] == "model":
+                ctx.log(self.contract.name,
+                        "Model synthesis had no citations, kept the "
+                        "deterministic cited brief")
         self.use_tool("artifact_write")
         art = ctx.artifact(self.contract.name, "research_brief.md", result["brief"],
                            {"inputs": ["sources"], "tools": ["source_read"],
-                            "abstentions": result["abstentions"]})
+                            "abstentions": result["abstentions"],
+                            "mode": mode, "model": model_name})
         return {"brief_artifact": art["id"], "abstentions": result["abstentions"],
-                "flagged": result["flagged"],
+                "flagged": result["flagged"], "mode": mode,
                 "acceptance_passed": "[S" in result["brief"] or bool(result["abstentions"])}
 
 
@@ -176,7 +242,7 @@ class Reviewer(BaseAgent):
     contract = AgentContract(
         name="reviewer", role_ar="المراجع", role_en="Reviewer",
         skills=["annotate", "checks", "approve", "request_changes"],
-        allowed_tools=["artifact_read", "artifact_write", "checks_run"],
+        allowed_tools=["artifact_read", "artifact_write", "checks_run", "model"],
         permission_scope="review and block only, never edits the reviewed version",
         input_schema={"text": "str", "checks": "dict", "version_hash": "str"},
         output_schema={"annotations": "list", "decision": "str"},
@@ -249,10 +315,53 @@ class Reviewer(BaseAgent):
         version_hash = task.inputs.get("version_hash") or payload_hash(text)
         result = self.review(text, checks, version_hash,
                              task.inputs.get("reviewed_hash"))
+        # The decision above is deterministic code: checks, annotations,
+        # version hash. The model only writes the human review notes
+        # about what was actually produced, it cannot approve anything.
+        self.use_tool("model")
+        dep_lines = []
+        for dep_id, out in sorted(deps.items()):
+            if isinstance(out, dict):
+                facts = {k: v for k, v in out.items()
+                          if k in ("mode", "acceptance_passed", "abstentions",
+                                   "flagged", "decision")}
+                dep_lines.append(f"- {dep_id}: {facts}")
+        goal = task.inputs.get("goal", "") or text
+        lang = language_name(goal_language(goal))
+        fallback_notes = (
+            "# Review notes\n\n"
+            f"Decision: {result['decision']}. {result['reason']}.\n"
+            f"Checks: {checks}.\n"
+            f"Annotations: {len(result['annotations'])}.\n"
+            "Template mode: no model connected, these notes come from "
+            "the deterministic checks only.\n")
+        generated = ctx.generate(
+            self.contract.name,
+            f"Goal: {goal}\n"
+            f"Deterministic decision: {result['decision']} "
+            f"({result['reason']})\n"
+            f"Checks: {json.dumps(checks, ensure_ascii=False)}\n"
+            f"Annotations: {json.dumps(result['annotations'], ensure_ascii=False)}\n"
+            "Upstream task results:\n" + "\n".join(dep_lines) + "\n\n"
+            "Write short review notes in Markdown: what was produced, "
+            "what looks solid, what is weak or missing, and the single "
+            "most important next fix. Base it only on the facts above. "
+            "Do not change the decision and do not invent results.",
+            system=(f"You are the reviewer of a ten agent team. "
+                    f"Write in {lang}. Direct and specific."),
+            fallback=fallback_notes)
+        notes = generated["text"]
+        result["mode"] = generated["mode"]
         self.use_tool("artifact_write")
         art = ctx.artifact(self.contract.name, "review_record.json", result,
-                           {"inputs": ["reviewed_text"], "tools": ["checks_run"]})
+                           {"inputs": ["reviewed_text"], "tools": ["checks_run"],
+                            "mode": generated["mode"]})
+        notes_art = ctx.artifact(
+            self.contract.name, "review_notes.md", notes,
+            {"inputs": ["review_record.json"], "tools": ["model"],
+             "mode": generated["mode"], "model": generated["model"]})
         result["review_artifact"] = art["id"]
+        result["review_notes_artifact"] = notes_art["id"]
         result["acceptance_passed"] = True
         return result
 

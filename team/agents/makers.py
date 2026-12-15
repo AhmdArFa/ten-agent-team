@@ -7,7 +7,8 @@ import shutil
 import sys
 from pathlib import Path
 
-from ..models import AgentContract, ApprovalRequired, Task
+from ..models import (AgentContract, ApprovalRequired, Task, goal_language,
+                      language_name)
 from ..runtime import BaseAgent, run_sandboxed
 
 
@@ -117,18 +118,46 @@ Brief: {brief}
 
     def run(self, ctx, task: Task) -> dict:
         brief = task.inputs.get("brief", "operator control room")
+        # Token values stay deterministic code so contrast and the
+        # one accent rule always hold. The model writes the rationale
+        # for this brief and palette, it does not pick raw hex values.
         tokens = self.tokens(brief)
         design = self.design_md(brief, tokens)
         critique = self.critique(task.inputs.get("observed_colors", []), tokens)
+        self.use_tool("model")
+        lang = language_name(goal_language(brief))
+        fallback_rationale = (
+            "Template mode: no model connected. The palette keeps one "
+            f"working accent ({tokens['color']['accent']}) on a dark "
+            "canvas with light text, so contrast stays readable and "
+            "Arabic RTL and English share one system.")
+        generated = ctx.generate(
+            self.contract.name,
+            f"Brief: {brief}\n"
+            f"Palette: {json.dumps(tokens['color'])}\n"
+            f"Typography: {json.dumps(tokens['font'])}\n\n"
+            "Write a short design rationale in Markdown for this brief: "
+            "why this palette and accent fit the product, how the "
+            "typography and spacing should feel, and two concrete "
+            "component decisions. Refer to the palette colors by role "
+            "and hex. Do not invent new hex values.",
+            system=(f"You are the designer of a ten agent team. "
+                    f"Write in {lang}. Concrete, no filler."),
+            fallback=fallback_rationale)
+        design = (design.rstrip() + "\n\n## Rationale\n\n"
+                  + generated["text"].strip() + "\n")
         self.use_tool("artifact_write")
         a1 = ctx.artifact(self.contract.name, "DESIGN.md", design,
-                          {"inputs": ["brief"], "tools": ["model"]})
+                          {"inputs": ["brief"], "tools": ["model"],
+                           "mode": generated["mode"],
+                           "model": generated["model"]})
         a2 = ctx.artifact(self.contract.name, "tokens.json", tokens,
                           {"inputs": ["DESIGN.md"]})
         ctx.artifact(self.contract.name, "tokens.css", self.css_variables(tokens),
                      {"inputs": ["tokens.json"]})
         return {"design_artifact": a1["id"], "tokens_artifact": a2["id"],
                 "tokens": tokens, "critique": critique,
+                "mode": generated["mode"],
                 "acceptance_passed": bool(tokens["color"]["accent"])}
 
 
@@ -136,7 +165,7 @@ class VideoEditor(BaseAgent):
     contract = AgentContract(
         name="video_editor", role_ar="المونتير", role_en="Video Editor",
         skills=["probe", "trim", "resize", "captions", "export_presets"],
-        allowed_tools=["ffmpeg", "artifact_write", "sandbox_exec"],
+        allowed_tools=["ffmpeg", "artifact_write", "sandbox_exec", "model"],
         permission_scope="media jobs in sandbox only",
         input_schema={"input_path": "str", "captions": "list"},
         output_schema={"job": "dict", "probe": "dict"},
@@ -282,8 +311,41 @@ class VideoEditor(BaseAgent):
             result["stderr_tail"] = (job.get("stderr") or "")[-1500:]
         return result
 
+    def write_captions(self, ctx, task: Task) -> tuple:
+        """Caption lines from the model when connected, else templates."""
+        explicit = task.inputs.get("captions")
+        if explicit:
+            return list(explicit), "template"
+        goal = task.inputs.get("goal", "") or task.inputs.get("brief", "")
+        arabic = goal_language(goal) == "ar"
+        fallback = (["فريق واحد، هدف واحد.", "Ten agents. One goal."]
+                    if arabic else ["Ten agents. One goal."])
+        if not goal:
+            return fallback, "template"
+        self.use_tool("model")
+        generated = ctx.generate(
+            self.contract.name,
+            f"Goal: {goal}\n\n"
+            "Write exactly two short caption lines for a 3 second "
+            "vertical teaser video about this goal, one line each, "
+            "at most 6 words per line. First line in the goal language, "
+            "second line in English if the first is not English. "
+            "Output only the two lines, no numbering, no quotes.",
+            system="You are the video editor of a ten agent team. "
+                   "Captions only, nothing else.",
+            fallback="\n".join(fallback))
+        if generated["mode"] != "model":
+            return fallback, "template"
+        lines = []
+        for raw in generated["text"].splitlines():
+            line = re.sub(r"^\s*[-*\d.)]+\s*", "", raw).strip().strip('"')
+            if line:
+                lines.append(line[:80])
+        return (lines[:2] or fallback), ("model" if lines else "template")
+
     def run(self, ctx, task: Task) -> dict:
         self.use_tool("ffmpeg")
+        captions, captions_mode = self.write_captions(ctx, task)
         workdir = ctx.store.sandbox_path(ctx.run_id, "video")
         input_path = task.inputs.get("input_path")
         if not input_path:
@@ -303,13 +365,14 @@ class VideoEditor(BaseAgent):
                         if unavailable else
                         "ffmpeg present but the test clip job failed"}
             input_path = clip["path"]
-        result = self.export_vertical(
-            workdir, input_path,
-            task.inputs.get("captions", ["Ten agents. One goal."]))
+        result = self.export_vertical(workdir, input_path, captions)
+        result["captions"] = captions
+        result["captions_written_by"] = captions_mode
         ctx.tool_charge(self.contract.name, "ffmpeg", "vertical export")
         self.use_tool("artifact_write")
         art = ctx.artifact(self.contract.name, "video_job.json", result,
-                           {"inputs": [str(input_path)], "tools": ["ffmpeg"]})
+                           {"inputs": [str(input_path)], "tools": ["ffmpeg"],
+                            "mode": captions_mode})
         if result.get("available"):
             ctx.artifact(self.contract.name, "teaser_vertical.mp4",
                          Path(result["output_path"]).read_bytes(),
@@ -324,6 +387,7 @@ class VideoEditor(BaseAgent):
             # Only a genuinely missing ffmpeg passes as unavailable.
             ok = result.get("status") == "unavailable"
         return {"job": result, "video_artifact": art["id"],
+                "captions": captions, "mode": captions_mode,
                 "acceptance_passed": bool(ok),
                 "acceptance_detail": result.get("reason", "")}
 
@@ -454,7 +518,8 @@ class Hands(BaseAgent):
     contract = AgentContract(
         name="hands", role_ar="الإيدين", role_en="Hands",
         skills=["scaffold", "build", "test", "cli_wrapper_generation"],
-        allowed_tools=["sandbox_exec", "artifact_write", "file_write_sandbox"],
+        allowed_tools=["sandbox_exec", "artifact_write", "file_write_sandbox",
+                       "model"],
         permission_scope="sandbox writes only, mutating external commands need approval",
         input_schema={"brief": "str", "openapi": "dict"},
         output_schema={"scaffold": "dict", "wrapper": "dict"},
@@ -467,7 +532,8 @@ class Hands(BaseAgent):
 
     def scaffold_landing(self, workdir: Path, title: str,
                          accent: str = "#0e7c7b",
-                         tokens: dict | None = None) -> dict:
+                         tokens: dict | None = None,
+                         copy: dict | None = None) -> dict:
         site = Path(workdir).resolve() / "landing"
         site.mkdir(parents=True, exist_ok=True)
         colors = dict((tokens or {}).get("color") or {})
@@ -479,30 +545,74 @@ class Hands(BaseAgent):
         on_accent = colors.get("on_accent", "#ffffff")
         font = ((tokens or {}).get("font") or {}).get(
             "family", "system-ui, 'Segoe UI', Tahoma, sans-serif")
-        arabic = any("\u0600" <= ch <= "\u06ff" for ch in title)
+        copy = copy or {}
+        headline = str(copy.get("headline") or title).strip()
+        arabic = any("\u0600" <= ch <= "\u06ff" for ch in headline + title)
         lang, direction = ("ar", "rtl") if arabic else ("en", "ltr")
-        body_text = ("صفحة هبوط بناها فريق الوكلاء العشرة في بيئة اختبار."
-                     if arabic else
-                     "Built by the ten agent team in a sandbox. Test run only.")
-        cta_text = "ابدأ" if arabic else "Start"
+        body_text = str(copy.get("body") or (
+            "صفحة هبوط بناها فريق الوكلاء العشرة في بيئة اختبار."
+            if arabic else
+            "Built by the ten agent team in a sandbox. Test run only."))
+        cta_text = str(copy.get("cta") or ("ابدأ" if arabic else "Start"))
+        benefits = [str(b).strip() for b in (copy.get("benefits") or [])
+                    if str(b).strip()][:3]
+        if not benefits:
+            benefits = (["خطة واضحة من أول يوم", "تصميم وبناء ومراجعة في مكان واحد",
+                         "نتيجة جاهزة للمراجعة والتنزيل"]
+                        if arabic else
+                        ["A clear plan from day one",
+                         "Design, build, and review in one place",
+                         "A result ready to review and download"])
+        eyebrow = "فريق الوكلاء العشرة" if arabic else "Ten Agent Team"
+        benefits_title = "ليه ده يفرق" if arabic else "Why it matters"
+        footer_text = ("اتعمل بفريق الوكلاء العشرة في بيئة اختبار آمنة."
+                       if arabic else
+                       "Built by the ten agent team in a safe sandbox.")
         safe_title = html.escape(title.strip())
+        safe_headline = html.escape(headline)
+        safe_body = html.escape(body_text)
+        safe_cta = html.escape(cta_text)
+        benefit_cards = "\n".join(
+            f'<article class="benefit"><h3>{html.escape(b)}</h3></article>'
+            for b in benefits)
         # The stylesheet is inlined as well as written to style.css: the
         # control room previews index.html on its own, so a linked sheet
         # would not load there and the page would render unstyled black
         # text on the dark preview background.
+        border = colors.get("border", "#27405f")
         css = (
+            f"* {{ box-sizing: border-box; }}\n"
             f"body {{ font-family: {font}; background: {canvas}; "
-            f"color: {text_color}; margin: 0; padding: 40px; "
-            f"line-height: 1.6; }}\n"
-            f"main {{ background: {surface}; border-radius: 16px; "
-            f"padding: 40px; max-width: 760px; margin: 0 auto; }}\n"
-            f"h1 {{ color: {text_color}; font-size: 40px; line-height: 1.25; "
-            f"white-space: normal; overflow-wrap: break-word; "
-            f"text-overflow: clip; }}\n"
-            f"p {{ color: {muted}; font-size: 18px; }}\n"
+            f"color: {text_color}; margin: 0; padding: 32px 20px 24px; "
+            f"line-height: 1.65; }}\n"
+            f"main {{ max-width: 880px; margin: 0 auto; display: grid; "
+            f"gap: 20px; }}\n"
+            f".hero {{ background: {surface}; border: 1px solid {border}; "
+            f"border-radius: 20px; padding: 48px 40px; }}\n"
+            f".eyebrow {{ color: {accent}; font-weight: 700; font-size: 14px; "
+            f"letter-spacing: 0.04em; margin: 0 0 12px; }}\n"
+            f"h1 {{ color: {text_color}; font-size: 42px; line-height: 1.25; "
+            f"margin: 0 0 16px; white-space: normal; "
+            f"overflow-wrap: break-word; text-overflow: clip; }}\n"
+            f".lede {{ color: {muted}; font-size: 19px; margin: 0 0 28px; "
+            f"max-width: 62ch; }}\n"
             f"button {{ background: {accent}; color: {on_accent}; border: 0; "
-            f"border-radius: 10px; padding: 14px 28px; min-height: 44px; "
-            f"font-size: 17px; cursor: pointer; }}\n")
+            f"border-radius: 12px; padding: 14px 32px; min-height: 48px; "
+            f"font-size: 17px; font-weight: 700; cursor: pointer; }}\n"
+            f"button:hover {{ filter: brightness(1.12); }}\n"
+            f"button:focus-visible {{ outline: 3px solid {text_color}; "
+            f"outline-offset: 3px; }}\n"
+            f"#status {{ color: {muted}; min-height: 28px; }}\n"
+            f".benefits h2 {{ font-size: 24px; margin: 8px 0 14px; }}\n"
+            f".benefit-grid {{ display: grid; gap: 14px; "
+            f"grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }}\n"
+            f".benefit {{ background: {surface}; border: 1px solid {border}; "
+            f"border-radius: 16px; padding: 22px; }}\n"
+            f".benefit h3 {{ margin: 0; font-size: 18px; line-height: 1.5; }}\n"
+            f"footer {{ color: {muted}; font-size: 14px; text-align: center; "
+            f"padding: 12px 0 4px; }}\n"
+            f"@media (max-width: 640px) {{ .hero {{ padding: 32px 22px; }} "
+            f"h1 {{ font-size: 32px; }} }}\n")
         (site / "index.html").write_text(f"""<!DOCTYPE html>
 <html lang="{lang}" dir="{direction}">
 <head>
@@ -515,10 +625,20 @@ class Hands(BaseAgent):
 </head>
 <body>
 <main>
-<h1>{safe_title}</h1>
-<p>{body_text}</p>
-<button id="cta" type="button">{cta_text}</button>
+<section class="hero">
+<p class="eyebrow">{html.escape(eyebrow)}</p>
+<h1>{safe_headline}</h1>
+<p class="lede">{safe_body}</p>
+<button id="cta" type="button">{safe_cta}</button>
 <p id="status" role="status"></p>
+</section>
+<section class="benefits">
+<h2>{html.escape(benefits_title)}</h2>
+<div class="benefit-grid">
+{benefit_cards}
+</div>
+</section>
+<footer>{html.escape(footer_text)}</footer>
 </main>
 <script src="app.js"></script>
 </body>
@@ -535,8 +655,11 @@ class Hands(BaseAgent):
             "html = Path('index.html').read_text(encoding='utf-8')\n"
             "css = Path('style.css').read_text(encoding='utf-8')\n"
             "assert '<h1>' in html, 'missing heading'\n"
+            "assert 'class=\"hero\"' in html, 'missing hero section'\n"
+            "assert 'class=\"benefit\"' in html, 'missing benefits'\n"
+            "assert '<footer>' in html, 'missing footer'\n"
             "assert 'id=\"cta\"' in html, 'missing call to action'\n"
-            "assert 'min-height: 44px' in css, 'touch target too small'\n"
+            "assert 'min-height: 48px' in css, 'touch target too small'\n"
             f"assert 'background: {canvas}' in html, 'inline canvas missing'\n"
             f"assert 'color: {text_color}' in html, 'inline text color missing'\n"
             "assert 'overflow-wrap: break-word' in css, 'heading must wrap'\n"
@@ -545,6 +668,8 @@ class Hands(BaseAgent):
         files = sorted(p.name for p in site.iterdir() if p.is_file())
         return {"path": str(site), "files": files, "test": result,
                 "tests_passed": result["returncode"] == 0,
+                "copy": {"headline": headline, "body": body_text,
+                         "cta": cta_text, "benefits": benefits},
                 "lang": lang, "dir": direction,
                 "colors": {"canvas": canvas, "surface": surface,
                            "text": text_color, "muted": muted,
@@ -600,6 +725,52 @@ class Hands(BaseAgent):
         ctx.tool_charge(self.contract.name, "sandbox_exec", " ".join(cmd[:3]))
         return result
 
+    def write_copy(self, ctx, task: Task) -> tuple:
+        """Landing copy from the model when connected, else templates."""
+        goal = task.inputs.get("goal", "") or task.inputs.get("brief", "")
+        title = task.inputs.get("title", "Test product")
+        if not goal:
+            return {}, "template"
+        self.use_tool("model")
+        lang = language_name(goal_language(goal))
+        generated = ctx.generate(
+            self.contract.name,
+            f"Goal: {goal}\nPage title: {title}\n\n"
+            "Write landing page copy in the goal language. Reply with "
+            "JSON only, no markdown fences, exactly this shape: "
+            '{"headline": "short headline, at most 8 words", '
+            '"body": "one or two sentences, honest, no invented '
+            'numbers or claims", "cta": "button text, at most 3 words", '
+            '"benefits": ["three short benefit lines, specific to '
+            'this goal, no invented numbers"]}',
+            system=(f"You are the builder of a ten agent team writing "
+                    f"landing copy in {lang}. JSON only."),
+            fallback="")
+        if generated["mode"] != "model":
+            return {}, "template"
+        match = re.search(r"\{.*\}", generated["text"], re.DOTALL)
+        if not match:
+            ctx.log(self.contract.name,
+                    "Model copy was not JSON, kept template copy")
+            return {}, "template"
+        try:
+            copy = json.loads(match.group(0))
+        except ValueError:
+            ctx.log(self.contract.name,
+                    "Model copy JSON did not parse, kept template copy")
+            return {}, "template"
+        clean = {}
+        for key, limit in (("headline", 120), ("body", 400), ("cta", 40)):
+            value = str(copy.get(key) or "").strip()
+            if value:
+                clean[key] = value[:limit]
+        benefits = [str(b).strip()[:120]
+                    for b in (copy.get("benefits") or [])
+                    if str(b).strip()][:3]
+        if benefits:
+            clean["benefits"] = benefits
+        return (clean, "model") if clean else ({}, "template")
+
     def run(self, ctx, task: Task) -> dict:
         self.use_tool("file_write_sandbox")
         workdir = ctx.store.sandbox_path(ctx.run_id, "hands")
@@ -607,9 +778,10 @@ class Hands(BaseAgent):
         tokens = task.inputs.get("tokens") or design.get("tokens")
         accent = task.inputs.get("accent") or (
             ((tokens or {}).get("color") or {}).get("accent", "#0e7c7b"))
+        copy, copy_mode = self.write_copy(ctx, task)
         scaffold = self.scaffold_landing(
             workdir, task.inputs.get("title", "Test product"), accent,
-            tokens=tokens)
+            tokens=tokens, copy=copy)
         wrapper = None
         if task.inputs.get("openapi"):
             wrapper = self.generate_wrapper(task.inputs["openapi"])
@@ -619,9 +791,10 @@ class Hands(BaseAgent):
         self.use_tool("artifact_write")
         art = ctx.artifact(
             self.contract.name, "landing_package.json",
-            {"scaffold": scaffold,
+            {"scaffold": scaffold, "copy_written_by": copy_mode,
              "wrapper_commands": (wrapper or {}).get("commands", [])},
-            {"inputs": ["DESIGN.md"], "tools": ["sandbox_exec"]})
+            {"inputs": ["DESIGN.md"], "tools": ["sandbox_exec"],
+             "mode": copy_mode})
         for name in ("index.html", "style.css", "app.js"):
             p = Path(scaffold["path"]) / name
             if p.exists():
@@ -632,5 +805,5 @@ class Hands(BaseAgent):
             ctx.artifact(self.contract.name, "generated_wrapper.py",
                          wrapper["module"], {"inputs": ["openapi fixture"]})
         return {"scaffold": scaffold, "wrapper": wrapper,
-                "landing_artifact": art["id"],
+                "landing_artifact": art["id"], "mode": copy_mode,
                 "acceptance_passed": scaffold["tests_passed"]}

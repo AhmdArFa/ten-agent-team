@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .agents import build_agents
 from .models import Task, payload_hash
+from .providers import TemplateProvider
 from .runtime import Orchestrator, RunContext
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
@@ -84,7 +85,8 @@ def route_goal(goal: str) -> dict:
 
 def run_goal(store, goal: str, budget_tokens: int = 200000,
              constraints: dict | None = None, provider=None,
-             ctx_holder: dict | None = None) -> dict:
+             ctx_holder: dict | None = None,
+             user_id: str | None = None) -> dict:
     """Goal run routed by the goal text.
 
     Core five always run. Video, 3D, Hands, Supervisor, and Remote join
@@ -93,19 +95,23 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
     constraints = constraints or {}
     routing = route_goal(goal)
     routed = set(routing["agents"])
-    run_id = store.create_run(goal, budget_tokens)
+    run_id = store.create_run(goal, budget_tokens, user_id=user_id)
     ctx = RunContext(store, run_id, budget_tokens, provider=provider)
     if ctx_holder is not None:
         ctx_holder[run_id] = ctx
     agents = build_agents()
     store.event(run_id, "routing",
                 "Agents routed: " + ", ".join(routing["agents"]))
+    model = ctx.model_status
+    store.event(run_id, "model",
+                f"Model mode: {model['mode']} ({model['detail']})")
     tasks = [
         Task(id="plan", title="Plan and specification", agent="project_manager",
              inputs={"goal": goal, "constraints": constraints}),
         Task(id="research", title="Research with citations or abstention",
              agent="researcher", deps=["plan"],
-             inputs={"questions": [goal], "sources": constraints.get("sources", []),
+             inputs={"goal": goal, "questions": [goal],
+                     "sources": constraints.get("sources", []),
                      "claims": []}),
         Task(id="design", title="Design system and tokens", agent="designer",
              deps=["plan"], inputs={"brief": goal}),
@@ -113,7 +119,7 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
     maker_ids = []
     if "hands" in routed:
         hands_inputs = {"title": constraints.get("title", goal),
-                        "brief": goal}
+                        "brief": goal, "goal": goal}
         if constraints.get("openapi"):
             hands_inputs["openapi"] = constraints["openapi"]
         tasks.append(Task(
@@ -121,11 +127,12 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
             deps=["design"], inputs=hands_inputs))
         maker_ids.append("build")
     if "video_editor" in routed:
+        video_inputs = {"goal": goal}
+        if constraints.get("captions"):
+            video_inputs["captions"] = constraints["captions"]
         tasks.append(Task(
             id="video", title="Vertical video export with captions",
-            agent="video_editor", deps=["plan"],
-            inputs={"captions": constraints.get(
-                "captions", [goal[:60], "Ten agents. One goal."])}))
+            agent="video_editor", deps=["plan"], inputs=video_inputs))
         maker_ids.append("video")
     if "artist_3d" in routed:
         tasks.append(Task(
@@ -135,7 +142,8 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
     tasks.append(Task(
         id="review", title="Review the plan and outputs", agent="reviewer",
         deps=["research", "design"] + maker_ids,
-        inputs={"text": goal, "checks": {"plan_present": True}}))
+        inputs={"goal": goal, "text": goal,
+                "checks": {"plan_present": True}}))
     tail_deps = ["review"]
     if "supervisor" in routed:
         tasks.append(Task(
@@ -158,22 +166,29 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
     if ctx.cancel_event.is_set():
         status = "cancelled"
     result = {"run_id": run_id, "status": status, "summary": summary,
-              "routing": routing,
+              "routing": routing, "model": model,
               "ledger": store.ledger_totals(run_id),
               "artifacts": store.list_artifacts(run_id)}
     store.finish_run(run_id, status,
                      {"done": summary["done"], "total": summary["total"],
-                      "agents": routing["agents"]})
+                      "agents": routing["agents"], "model": model})
     return result
 
 
 def run_acceptance(store, budget_tokens: int = 200000, provider=None,
                    ctx_holder: dict | None = None) -> dict:
-    """Full acceptance scenario. Mock provider, no network, fictional product."""
+    """Full acceptance scenario. Template mode, no network, fictional product.
+
+    Acceptance always runs in template mode unless a provider is passed
+    explicitly, so it stays deterministic even on a machine where a
+    real model is connected for normal goal runs.
+    """
     goal = ("Build a small product launch package for a fictional test product "
             "called Nimbus Bottle. Test run only.")
     run_id = store.create_run(goal, budget_tokens)
-    ctx = RunContext(store, run_id, budget_tokens, provider=provider)
+    ctx = RunContext(store, run_id, budget_tokens,
+                     provider=provider or TemplateProvider(
+                         "Acceptance scenario runs in template mode."))
     if ctx_holder is not None:
         ctx_holder[run_id] = ctx
     agents = build_agents()

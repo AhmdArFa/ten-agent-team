@@ -11,7 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from team.agents import build_agents
 from team.models import ApprovalRequired, PermissionError_, Task, payload_hash
-from team.providers import MockProvider
+from team.providers import (MockProvider, OpenAICompatibleProvider,
+                            TemplateProvider, detect_ollama, get_provider)
 from team.runtime import Orchestrator, RunContext
 from team.server import serve
 from team.store import Store
@@ -26,6 +27,18 @@ class TeamTestCase(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def setup_admin(self, port, email="admin@example.com",
+                    password="admin-password-1"):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/setup",
+            data=json.dumps({"email": email, "password": password,
+                             "name": "Admin"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=10) as r:
+            cookie = r.headers.get("Set-Cookie", "").split(";")[0]
+            json.loads(r.read().decode("utf-8"))
+        return cookie
 
     def ctx(self, budget=200000):
         run_id = self.store.create_run("test goal", budget)
@@ -372,10 +385,13 @@ class TestServer(TeamTestCase):
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
+        cookie = self.setup_admin(port)
         try:
             def get(path):
-                with urllib.request.urlopen(
-                        f"http://127.0.0.1:{port}{path}", timeout=10) as r:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    headers={"Cookie": cookie})
+                with urllib.request.urlopen(req, timeout=10) as r:
                     return r.status, r.read().decode("utf-8")
 
             status, body = get("/")
@@ -388,7 +404,7 @@ class TestServer(TeamTestCase):
 
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/acceptance",
-                data=b"{}", headers={"Content-Type": "application/json"},
+                data=b"{}", headers={"Content-Type": "application/json", "Cookie": cookie},
                 method="POST")
             with urllib.request.urlopen(req, timeout=10) as r:
                 started = json.loads(r.read().decode("utf-8"))
@@ -417,10 +433,13 @@ class TestServer(TeamTestCase):
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
+        cookie = self.setup_admin(port)
         try:
             def get(path):
-                with urllib.request.urlopen(
-                        f"http://127.0.0.1:{port}{path}", timeout=15) as r:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    headers={"Cookie": cookie})
+                with urllib.request.urlopen(req, timeout=15) as r:
                     return r.status, dict(r.headers), r.read()
 
             goal = ("ابن حزمة إطلاق صغيرة لمنتج تجريبي: صفحة هبوط، "
@@ -428,7 +447,7 @@ class TestServer(TeamTestCase):
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/runs",
                 data=json.dumps({"goal": goal}).encode("utf-8"),
-                headers={"Content-Type": "application/json"}, method="POST")
+                headers={"Content-Type": "application/json", "Cookie": cookie}, method="POST")
             with urllib.request.urlopen(req, timeout=15) as r:
                 started = json.loads(r.read().decode("utf-8"))
             import time
@@ -473,6 +492,8 @@ class TestServer(TeamTestCase):
             self.assertIn('id="composer"', page)
             self.assertIn('id="voice-btn"', page)
             self.assertIn('id="send-btn"', page)
+            self.assertIn('id="examples"', page)
+            self.assertIn('id="model-status"', page)
             self.assertIn('<details id="tech-details"', page)
             self.assertNotIn('<details id="tech-details" open', page)
             _, _, body = get("/app.js")
@@ -480,6 +501,8 @@ class TestServer(TeamTestCase):
             self.assertIn("SpeechRecognition", script)
             self.assertIn("ar-EG", script)
             self.assertIn("result-card", script)
+            self.assertIn("example-chip", script)
+            self.assertIn("/api/model", script)
         finally:
             server.shutdown()
             server.server_close()
@@ -498,21 +521,23 @@ class TestServer(TeamTestCase):
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
+        cookie = self.setup_admin(port)
         try:
             goal = ("ابن حزمة إطلاق صغيرة لمنتج تجريبي: صفحة هبوط، "
                     "فيديو عمودي بترجمة، سكربت مشهد ثلاثي الأبعاد")
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/runs",
                 data=json.dumps({"goal": goal}).encode("utf-8"),
-                headers={"Content-Type": "application/json"}, method="POST")
+                headers={"Content-Type": "application/json", "Cookie": cookie}, method="POST")
             with urllib.request.urlopen(req, timeout=15) as r:
                 started = json.loads(r.read().decode("utf-8"))
             deadline = time.time() + 90
             final = None
             while time.time() < deadline:
-                with urllib.request.urlopen(
-                        f"http://127.0.0.1:{port}/api/runs/"
-                        f"{started['run_id']}", timeout=15) as r:
+                poll = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/runs/"
+                    f"{started['run_id']}", headers={"Cookie": cookie})
+                with urllib.request.urlopen(poll, timeout=15) as r:
                     data = json.loads(r.read().decode("utf-8"))
                 if data["run"]["status"] in ("done", "failed", "cancelled"):
                     final = data
@@ -523,9 +548,10 @@ class TestServer(TeamTestCase):
             names = {a["name"] for a in final["artifacts"]}
             job_art = next(a for a in final["artifacts"]
                            if a["name"] == "video_job.json")
-            with urllib.request.urlopen(
-                    f"http://127.0.0.1:{port}{job_art['view_url']}",
-                    timeout=15) as r:
+            job_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{job_art['view_url']}",
+                headers={"Cookie": cookie})
+            with urllib.request.urlopen(job_req, timeout=15) as r:
                 job = json.loads(r.read().decode("utf-8"))
             if shutil.which("ffmpeg"):
                 self.assertIn("teaser_vertical.mp4", names)
@@ -543,6 +569,321 @@ class TestServer(TeamTestCase):
             server.shutdown()
             server.server_close()
             os.chdir(old_cwd)
+
+
+class _FakeModelHandler:
+    """Builds a handler class answering like a real chat endpoint."""
+
+    @staticmethod
+    def make(requests):
+        from http.server import BaseHTTPRequestHandler
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _json(self, data):
+                body = json.dumps(data).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/api/tags":
+                    self._json({"models": [
+                        {"name": "nomic-embed-text"},
+                        {"name": "llama3.2:latest"},
+                        {"name": "qwen2.5:7b"},
+                    ]})
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                requests.append(payload)
+                system = payload["messages"][0]["content"]
+                if "project manager" in system:
+                    text = ("# Specification\n\nMODEL SPEC for the goal.\n"
+                            "## Acceptance criteria\n- Model wrote this.")
+                elif "designer" in system:
+                    text = "MODEL RATIONALE: teal accent fits the brief."
+                elif "researcher" in system:
+                    text = "MODEL FINDING supported by the source [S1]."
+                elif "landing copy" in system:
+                    text = json.dumps({
+                        "headline": "MODEL HEADLINE",
+                        "body": "Model body copy for the product.",
+                        "cta": "ابدأ الآن"})
+                elif "video editor" in system:
+                    text = "MODEL CAPTION ONE\nModel caption two"
+                elif "reviewer" in system:
+                    text = ("# Review notes\n\nMODEL REVIEW: solid package, "
+                            "watch the research gap.")
+                else:
+                    text = "MODEL TEXT"
+                self._json({
+                    "choices": [{"message": {"content": text}}],
+                    "usage": {"prompt_tokens": 111,
+                              "completion_tokens": 55},
+                })
+
+        return Handler
+
+
+class TestModelProvider(TeamTestCase):
+    def _fake_model_server(self):
+        from http.server import ThreadingHTTPServer
+        requests = []
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), _FakeModelHandler.make(requests))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1], requests
+
+    def test_agents_use_real_model_and_ledger_records_usage(self):
+        port, requests = self._fake_model_server()
+        secret = "sk-testsecret1234567890"
+        provider = OpenAICompatibleProvider(
+            base_url=f"http://127.0.0.1:{port}/v1", model="fake-model",
+            api_key=secret, cost_per_1k_tokens=2.0, timeout_s=10)
+        goal = ("ابن حزمة إطلاق صغيرة لمنتج تجريبي: خطة ومواصفة، "
+                "نظام تصميم، صفحة هبوط باختبارات، فيديو عمودي بترجمة، "
+                "مراجعة، ودفتر تكلفة")
+        result = run_goal(self.store, goal, provider=provider)
+        self.assertEqual(result["status"], "done", result["summary"])
+        self.assertEqual(result["model"]["mode"], "model")
+        contents = {}
+        for art in result["artifacts"]:
+            data = self.store.read_artifact(art["id"])
+            contents[art["name"]] = data["content"]
+        self.assertIn("MODEL SPEC", contents["spec.md"])
+        self.assertIn("MODEL RATIONALE", contents["DESIGN.md"])
+        self.assertIn("MODEL HEADLINE", contents["landing/index.html"])
+        self.assertIn("MODEL REVIEW", contents["review_notes.md"])
+        job = json.loads(contents["video_job.json"])
+        self.assertEqual(job["captions_written_by"], "model")
+        self.assertIn("MODEL CAPTION ONE", job["captions"])
+        # Every model call reported usage 111 + 55, cost 2 per 1k.
+        rows = [r for r in self.store.ledger_rows(result["run_id"])
+                if r["kind"] == "model"]
+        self.assertGreaterEqual(len(rows), 5)
+        for row in rows:
+            self.assertEqual(row["input_tokens"], 111)
+            self.assertEqual(row["output_tokens"], 55)
+            self.assertIn("usage=reported", row["detail"])
+        self.assertAlmostEqual(
+            result["ledger"]["cost"],
+            round(len(rows) * 166 / 1000 * 2.0, 6), places=6)
+        # The key must not leak into artifacts, ledger, or events.
+        blob = json.dumps(contents, ensure_ascii=False)
+        blob += json.dumps(self.store.ledger_rows(result["run_id"]))
+        blob += json.dumps(self.store.list_events(result["run_id"]))
+        self.assertNotIn(secret, blob)
+        self.assertGreaterEqual(len(requests), 5)
+
+    def test_researcher_synthesizes_only_from_sources(self):
+        port, requests = self._fake_model_server()
+        provider = OpenAICompatibleProvider(
+            base_url=f"http://127.0.0.1:{port}/v1", model="fake-model",
+            timeout_s=10)
+        ctx = RunContext(self.store, self.store.create_run("r", 200000),
+                         200000, provider=provider)
+        researcher = self.agents["researcher"]
+        # No sources: abstain, and the model is never called.
+        out = researcher.run(ctx, Task(
+            id="r1", title="Research", agent="researcher",
+            inputs={"goal": "سوق", "questions": ["What is the market?"],
+                    "sources": [], "claims": []}))
+        self.assertEqual(len(out["abstentions"]), 1)
+        self.assertEqual(len(requests), 0)
+        # With sources: model synthesis with citations is used.
+        out = researcher.run(ctx, Task(
+            id="r2", title="Research", agent="researcher",
+            inputs={"goal": "سوق", "questions": ["What is the market?"],
+                    "sources": [{"title": "Report", "date": "2026-01-01",
+                                 "url": "https://example.com",
+                                 "text": "The market grew this year."}],
+                    "claims": []}))
+        self.assertEqual(out["mode"], "model")
+        brief = self.store.read_artifact(out["brief_artifact"])["content"]
+        self.assertIn("MODEL FINDING", brief)
+        self.assertIn("[S1]", brief)
+
+    def test_dead_endpoint_falls_back_to_labelled_templates(self):
+        provider = OpenAICompatibleProvider(
+            base_url="http://127.0.0.1:9/v1", model="fake-model",
+            api_key="sk-testsecret1234567890", timeout_s=2)
+        result = run_goal(self.store, "ابحث عن اتجاهات السوق وقدم خطة",
+                          provider=provider)
+        self.assertEqual(result["status"], "done", result["summary"])
+        spec = next(a for a in result["artifacts"] if a["name"] == "spec.md")
+        content = self.store.read_artifact(spec["id"])["content"]
+        self.assertIn("Template mode", content)
+        errors = [r for r in self.store.ledger_rows(result["run_id"])
+                  if r["kind"] == "model_error"]
+        self.assertGreaterEqual(len(errors), 1)
+        blob = json.dumps(self.store.list_events(result["run_id"]))
+        blob += json.dumps(self.store.ledger_rows(result["run_id"]))
+        self.assertNotIn("sk-testsecret1234567890", blob)
+
+    def test_ollama_detection_picks_qwen_and_env_priority(self):
+        import os
+        from unittest import mock
+        import team.providers as providers
+        port, _ = self._fake_model_server()
+        providers._ollama_cache.update({"at": 0.0, "provider": None})
+        env = {"TEAM_OLLAMA_BASE_URL": f"http://127.0.0.1:{port}"}
+        with mock.patch.dict(os.environ, env, clear=False):
+            for key in ("TEAM_MODEL_BASE_URL", "TEAM_MODEL_NAME",
+                        "TEAM_MODEL_MODE", "TEAM_OLLAMA_DISABLE",
+                        "TEAM_OLLAMA_MODEL"):
+                os.environ.pop(key, None)
+            provider = detect_ollama()
+            self.assertIsNotNone(provider)
+            self.assertEqual(provider.model, "qwen2.5:7b")
+            self.assertEqual(provider.status()["source"], "ollama")
+            # Env endpoint takes priority over Ollama detection.
+            os.environ["TEAM_MODEL_BASE_URL"] = "http://127.0.0.1:9/v1"
+            os.environ["TEAM_MODEL_NAME"] = "env-model"
+            provider = get_provider()
+            self.assertEqual(provider.model, "env-model")
+            self.assertEqual(provider.status()["source"], "env")
+            # Template mode can be forced.
+            os.environ["TEAM_MODEL_MODE"] = "template"
+            self.assertIsInstance(get_provider(), TemplateProvider)
+        providers._ollama_cache.update({"at": 0.0, "provider": None})
+
+
+class TestAccountsPlans(TeamTestCase):
+    def _server(self):
+        server = serve("127.0.0.1", 0, self.tmp)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return port
+
+    def _call(self, port, method, path, body=None, cookie=None):
+        import urllib.error
+        headers = {"Content-Type": "application/json"}
+        if cookie:
+            headers["Cookie"] = cookie
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}",
+            data=json.dumps(body).encode("utf-8") if body is not None else None,
+            headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return r.status, dict(r.headers), json.loads(
+                    r.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), json.loads(
+                e.read().decode("utf-8") or "{}")
+
+    def test_setup_register_login_and_role_gating(self):
+        port = self._server()
+        # Unauthenticated API is blocked, setup is needed first.
+        status, _, data = self._call(port, "GET", "/api/runs")
+        self.assertEqual(status, 401)
+        status, _, data = self._call(port, "GET", "/api/auth/me")
+        self.assertTrue(data["setup_needed"])
+        admin_cookie = self.setup_admin(port)
+        # Setup cannot run twice.
+        status, _, _ = self._call(
+            port, "POST", "/api/setup",
+            {"email": "x@example.com", "password": "password-123"})
+        self.assertEqual(status, 409)
+        # Register a normal user on the free plan.
+        status, headers, data = self._call(
+            port, "POST", "/api/register",
+            {"email": "user@example.com", "password": "user-password-1",
+             "name": "User"})
+        self.assertEqual(status, 201)
+        self.assertEqual(data["user"]["role"], "user")
+        self.assertEqual(data["plan"]["code"], "free")
+        user_cookie = headers["Set-Cookie"].split(";")[0]
+        # Wrong password rejected, right password works.
+        status, _, _ = self._call(
+            port, "POST", "/api/login",
+            {"email": "user@example.com", "password": "wrong-password"})
+        self.assertEqual(status, 401)
+        status, _, data = self._call(
+            port, "POST", "/api/login",
+            {"email": "user@example.com", "password": "user-password-1"})
+        self.assertEqual(status, 200)
+        # Admin routes blocked for the user, open for admin.
+        status, _, _ = self._call(
+            port, "GET", "/api/admin/overview", cookie=user_cookie)
+        self.assertEqual(status, 403)
+        status, _, data = self._call(
+            port, "GET", "/api/admin/overview", cookie=admin_cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["users"], 2)
+        self.assertIn("revenue_estimate_egp", data)
+        # Passwords are hashed, never plaintext, nowhere in the DB row.
+        record = self.store.get_user_by_email(
+            "user@example.com", with_hash=True)
+        self.assertTrue(record["password_hash"].startswith("pbkdf2_sha256$"))
+        self.assertNotIn("user-password-1", json.dumps(record))
+
+    def test_plan_quota_feature_gate_and_admin_assignment(self):
+        port = self._server()
+        admin_cookie = self.setup_admin(port)
+        status, headers, data = self._call(
+            port, "POST", "/api/register",
+            {"email": "free@example.com", "password": "user-password-1"})
+        user_cookie = headers["Set-Cookie"].split(";")[0]
+        user_id = data["user"]["id"]
+        # Free plan: video goal blocked with Arabic upgrade message.
+        status, _, data = self._call(
+            port, "POST", "/api/runs",
+            {"goal": "اعمل فيديو عمودي بترجمة لمنتج"}, cookie=user_cookie)
+        self.assertEqual(status, 403)
+        self.assertEqual(data["code"], "feature")
+        self.assertIn("رقى", data["error_ar"])
+        self.assertEqual(data["upgrade_to"], "silver")
+        # Shrink free quota to zero through admin plan editing: quota gate.
+        status, _, data = self._call(
+            port, "POST", "/api/admin/plans/free",
+            {"runs_per_month": 0}, cookie=admin_cookie)
+        self.assertEqual(status, 200)
+        status, _, data = self._call(
+            port, "POST", "/api/runs",
+            {"goal": "ابحث عن اتجاهات السوق"}, cookie=user_cookie)
+        self.assertEqual(status, 403)
+        self.assertEqual(data["code"], "quota")
+        # Admin assigns Gold: video goal now allowed, budget capped.
+        status, _, _ = self._call(
+            port, "POST", f"/api/admin/users/{user_id}/plan",
+            {"plan_code": "gold"}, cookie=admin_cookie)
+        self.assertEqual(status, 200)
+        status, _, data = self._call(port, "GET", "/api/account",
+                                     cookie=user_cookie)
+        self.assertEqual(data["plan"]["code"], "gold")
+        self.assertEqual(len(data["plans"]), 4)
+        status, _, data = self._call(
+            port, "POST", "/api/runs",
+            {"goal": "اعمل فيديو عمودي بترجمة لمنتج",
+             "budget_tokens": 999999}, cookie=user_cookie)
+        self.assertEqual(status, 202)
+        run = self.store.get_run(data["run_id"])
+        self.assertEqual(run["user_id"], user_id)
+        self.assertLessEqual(run["budget_tokens"], 200000)
+        # Another user cannot see this run.
+        status, headers, _ = self._call(
+            port, "POST", "/api/register",
+            {"email": "other@example.com", "password": "user-password-1"})
+        other_cookie = headers["Set-Cookie"].split(";")[0]
+        status, _, _ = self._call(
+            port, "GET", f"/api/runs/{data['run_id']}", cookie=other_cookie)
+        self.assertEqual(status, 404)
 
 
 if __name__ == "__main__":

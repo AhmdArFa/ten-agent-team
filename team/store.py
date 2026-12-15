@@ -78,16 +78,47 @@ class Store:
                     message TEXT, created_at REAL);
                 CREATE TABLE IF NOT EXISTS memory(
                     id TEXT PRIMARY KEY, scope TEXT, key TEXT, value TEXT, created_at REAL);
+                CREATE TABLE IF NOT EXISTS users(
+                    id TEXT PRIMARY KEY, email TEXT UNIQUE, name TEXT,
+                    password_hash TEXT, role TEXT, plan_code TEXT,
+                    active INTEGER, created_at REAL);
+                CREATE TABLE IF NOT EXISTS sessions(
+                    token_hash TEXT PRIMARY KEY, user_id TEXT,
+                    created_at REAL, expires_at REAL);
+                CREATE TABLE IF NOT EXISTS plans(
+                    code TEXT PRIMARY KEY, name_ar TEXT, name_en TEXT,
+                    price_egp REAL, runs_per_month INTEGER,
+                    token_budget_per_run INTEGER, retention_days INTEGER,
+                    features TEXT);
                 """
             )
+            cols = [r["name"] for r in
+                    c.execute("PRAGMA table_info(runs)").fetchall()]
+            if "user_id" not in cols:
+                c.execute("ALTER TABLE runs ADD COLUMN user_id TEXT")
+        self._seed_plans()
+
+    def _seed_plans(self):
+        from .plans import DEFAULT_PLANS
+        with self._lock, self._conn() as c:
+            for plan in DEFAULT_PLANS:
+                c.execute(
+                    "INSERT OR IGNORE INTO plans VALUES (?,?,?,?,?,?,?,?)",
+                    (plan["code"], plan["name_ar"], plan["name_en"],
+                     plan["price_egp"], plan["runs_per_month"],
+                     plan["token_budget_per_run"], plan["retention_days"],
+                     json.dumps(plan["features"])))
 
     # runs
-    def create_run(self, goal: str, budget_tokens: int = 200000) -> str:
+    def create_run(self, goal: str, budget_tokens: int = 200000,
+                   user_id: str | None = None) -> str:
         run_id = new_id("run")
         with self._lock, self._conn() as c:
             c.execute(
-                "INSERT INTO runs VALUES (?,?,?,?,?,?,?)",
-                (run_id, goal, "running", budget_tokens, now(), 0, ""),
+                "INSERT INTO runs(id,goal,status,budget_tokens,created_at,"
+                "finished_at,summary,user_id) VALUES (?,?,?,?,?,?,?,?)",
+                (run_id, goal, "running", budget_tokens, now(), 0, "",
+                 user_id),
             )
         self.audit(run_id, "system", "run_created", goal[:200])
         self.event(run_id, "run", f"Run created: {goal[:120]}")
@@ -115,11 +146,17 @@ class Store:
         d["summary"] = json.loads(d["summary"]) if d["summary"] else {}
         return d
 
-    def list_runs(self, limit: int = 50):
+    def list_runs(self, limit: int = 50, user_id: str | None = None):
         with self._conn() as c:
-            rows = c.execute(
-                "SELECT * FROM runs ORDER BY created_at DESC LIMIT ?", (limit,)
-            ).fetchall()
+            if user_id:
+                rows = c.execute(
+                    "SELECT * FROM runs WHERE user_id=? "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (user_id, limit)).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT * FROM runs ORDER BY created_at DESC LIMIT ?",
+                    (limit,)).fetchall()
         out = []
         for r in rows:
             d = dict(r)
@@ -385,3 +422,171 @@ class Store:
         p = self.sandbox_dir / run_id / re.sub(r"[^A-Za-z0-9._-]+", "_", name)
         p.mkdir(parents=True, exist_ok=True)
         return p
+
+    # accounts, sessions, plans
+    @staticmethod
+    def _public_user(row) -> dict | None:
+        if not row:
+            return None
+        d = dict(row)
+        d.pop("password_hash", None)
+        d["active"] = bool(d.get("active"))
+        return d
+
+    def user_count(self) -> int:
+        with self._conn() as c:
+            return c.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
+
+    def create_user(self, email: str, name: str, password_hash: str,
+                    role: str = "user", plan_code: str = "free") -> dict:
+        user_id = new_id("user")
+        with self._lock, self._conn() as c:
+            c.execute(
+                "INSERT INTO users VALUES (?,?,?,?,?,?,?,?)",
+                (user_id, email.strip().lower(), name, password_hash,
+                 role, plan_code, 1, now()))
+        return self.get_user(user_id)
+
+    def get_user(self, user_id: str) -> dict | None:
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM users WHERE id=?",
+                            (user_id,)).fetchone()
+        return self._public_user(row)
+
+    def get_user_by_email(self, email: str, with_hash: bool = False):
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM users WHERE email=?",
+                            (email.strip().lower(),)).fetchone()
+        if not row:
+            return None
+        if with_hash:
+            return dict(row)
+        return self._public_user(row)
+
+    def list_users(self) -> list:
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT * FROM users ORDER BY created_at").fetchall()
+        return [self._public_user(r) for r in rows]
+
+    def set_user_plan(self, user_id: str, plan_code: str) -> dict | None:
+        with self._lock, self._conn() as c:
+            c.execute("UPDATE users SET plan_code=? WHERE id=?",
+                      (plan_code, user_id))
+        return self.get_user(user_id)
+
+    def create_session(self, user_id: str, token_hash: str,
+                       expires_at: float):
+        with self._lock, self._conn() as c:
+            c.execute("INSERT INTO sessions VALUES (?,?,?,?)",
+                      (token_hash, user_id, now(), expires_at))
+
+    def user_for_session(self, token_hash: str) -> dict | None:
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id "
+                "WHERE s.token_hash=? AND s.expires_at>? AND u.active=1",
+                (token_hash, now())).fetchone()
+        return self._public_user(row)
+
+    def delete_session(self, token_hash: str):
+        with self._lock, self._conn() as c:
+            c.execute("DELETE FROM sessions WHERE token_hash=?",
+                      (token_hash,))
+
+    @staticmethod
+    def _plan_dict(row) -> dict:
+        d = dict(row)
+        d["features"] = json.loads(d["features"] or "{}")
+        return d
+
+    def list_plans(self) -> list:
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT * FROM plans ORDER BY price_egp").fetchall()
+        return [self._plan_dict(r) for r in rows]
+
+    def get_plan(self, code: str) -> dict | None:
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM plans WHERE code=?",
+                            (code,)).fetchone()
+        return self._plan_dict(row) if row else None
+
+    def update_plan(self, code: str, fields: dict) -> dict | None:
+        allowed = {"name_ar", "name_en", "price_egp", "runs_per_month",
+                   "token_budget_per_run", "retention_days", "features"}
+        sets, values = [], []
+        for key, value in (fields or {}).items():
+            if key not in allowed:
+                continue
+            if key == "features":
+                value = json.dumps(value)
+            sets.append(f"{key}=?")
+            values.append(value)
+        if sets:
+            with self._lock, self._conn() as c:
+                c.execute(f"UPDATE plans SET {', '.join(sets)} WHERE code=?",
+                          (*values, code))
+        return self.get_plan(code)
+
+    def usage_this_period(self, user_id: str) -> dict:
+        """Runs and tokens for the current calendar month, from records."""
+        import datetime
+        start = datetime.datetime.now().replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
+        with self._conn() as c:
+            runs = c.execute(
+                "SELECT COUNT(*) n FROM runs WHERE user_id=? "
+                "AND created_at>=?", (user_id, start)).fetchone()["n"]
+            row = c.execute(
+                "SELECT COALESCE(SUM(l.input_tokens+l.output_tokens),0) tok, "
+                "COALESCE(SUM(l.cost),0) cost FROM ledger l "
+                "JOIN runs r ON r.id=l.run_id "
+                "WHERE r.user_id=? AND r.created_at>=?",
+                (user_id, start)).fetchone()
+        return {"runs": runs, "tokens": int(row["tok"]),
+                "cost": round(float(row["cost"]), 6),
+                "period": datetime.datetime.now().strftime("%Y-%m")}
+
+    def admin_overview(self) -> dict:
+        import datetime
+        start = datetime.datetime.now().replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
+        plans = {p["code"]: p for p in self.list_plans()}
+        users = self.list_users()
+        revenue = sum(plans.get(u["plan_code"], {}).get("price_egp", 0)
+                      for u in users if u["active"] and u["role"] != "admin")
+        with self._conn() as c:
+            runs_month = c.execute(
+                "SELECT COUNT(*) n FROM runs WHERE created_at>=?",
+                (start,)).fetchone()["n"]
+            row = c.execute(
+                "SELECT COALESCE(SUM(input_tokens+output_tokens),0) tok, "
+                "COALESCE(SUM(cost),0) cost FROM ledger "
+                "WHERE created_at>=?", (start,)).fetchone()
+            run_rows = c.execute(
+                "SELECT r.id, r.status, r.created_at, r.user_id, "
+                "u.email, u.plan_code FROM runs r "
+                "LEFT JOIN users u ON u.id=r.user_id "
+                "ORDER BY r.created_at DESC LIMIT 50").fetchall()
+        runs = []
+        for r in run_rows:
+            totals = self.ledger_totals(r["id"])
+            runs.append({
+                "id": r["id"], "status": r["status"],
+                "created_at": r["created_at"], "user_email": r["email"],
+                "plan_code": r["plan_code"],
+                "tokens": totals["total_tokens"], "cost": totals["cost"],
+            })
+        return {
+            "users": len(users),
+            "paid_users": sum(1 for u in users
+                              if u["active"] and u["role"] != "admin"
+                              and plans.get(u["plan_code"], {})
+                              .get("price_egp", 0) > 0),
+            "revenue_estimate_egp": revenue,
+            "runs_this_month": runs_month,
+            "tokens_this_month": int(row["tok"]),
+            "model_cost_this_month": round(float(row["cost"]), 6),
+            "recent_runs": runs,
+        }

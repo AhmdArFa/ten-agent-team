@@ -21,6 +21,15 @@ def payload_hash(payload) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def goal_language(text: str) -> str:
+    """'ar' when the text contains Arabic script, else 'en'."""
+    return "ar" if any("\u0600" <= ch <= "\u06ff" for ch in text or "") else "en"
+
+
+def language_name(code: str) -> str:
+    return "Arabic" if code == "ar" else "English"
+
+
 def estimate_tokens(text: str) -> int:
     """Deterministic token estimate. Numbers come from code, never a model."""
     if not text:

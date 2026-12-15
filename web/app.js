@@ -40,6 +40,12 @@ const STRINGS = {
     voiceUnsupported: "المتصفح ده مش بيدعم الإدخال الصوتي. اكتب هدفك وهيمشي عادي.",
     voiceError: "الصوت ما اتسمعش كويس. جرب تاني أو اكتب الهدف.",
     welcome: "أهلا بيك. اكتب هدفك أو دوس اتكلم وقوله بصوتك، والفريق هيشتغل عليه ويرجعلك بالنتيجة هنا على طول.",
+    examplesLabel: "أو جرب هدف جاهز:",
+    examples: [
+      "ابن حزمة إطلاق لمنتج تجريبي: خطة، تصميم، صفحة هبوط، فيديو عمودي بترجمة، مراجعة وتكلفة",
+      "جهز صفحة هبوط لخدمة استشارات مع تصميم ومراجعة",
+      "اعمل فيديو عمودي قصير بترجمة لإطلاق منتج جديد",
+    ],
     needGoal: "اكتب الهدف الأول.",
     started: "تمام، بدأنا الشغل على هدفك.",
     working: (done, total, stages) =>
@@ -73,6 +79,38 @@ const STRINGS = {
     acceptance: "شغل اختبار القبول الكامل",
     langBtn: "English", idle: "جاهز", stale: "آخر تحديث",
     noRun: "لا يوجد تشغيل بعد.",
+    modelOn: (model, source) => source === "ollama"
+      ? `الموديل شغال: ${model} من Ollama على الجهاز ده.`
+      : `الموديل شغال: ${model}.`,
+    modelOff: "وضع القوالب: مفيش موديل موصول، النتائج من قوالب جاهزة. شغل Ollama على الجهاز أو اضبط TEAM_MODEL_BASE_URL و TEAM_MODEL_NAME عشان الفريق يكتب بموديل حقيقي.",
+    modelRunLine: (model) => `اتكتب بموديل: ${model}`,
+    templateRunLine: "اتكتب بوضع القوالب، مفيش موديل كان موصول.",
+    navChat: "الشات", navAccount: "حسابي", navAdmin: "لوحة الإدارة",
+    logout: "خروج", login: "دخول", register: "اعمل حساب جديد",
+    haveAccount: "عندي حساب، دخول", setupTitle: "إعداد حساب الإدارة",
+    setupSub: "أول مرة هنا. اعمل حساب الإدارة، وبعدها المستخدمين يقدروا يسجلوا.",
+    loginTitle: "سجل دخولك", registerTitle: "اعمل حسابك",
+    authSub: "حسابك بيحفظ تشغيلاتك وباقتك وحدود استخدامك.",
+    authName: "الاسم", authEmail: "البريد الإلكتروني",
+    authPassword: "كلمة السر",
+    account: "حسابي", plans: "الباقات", history: "تشغيلاتي",
+    admin: "لوحة الإدارة", adminUsers: "المستخدمون",
+    adminPlans: "تعديل الباقات", adminRuns: "أحدث التشغيلات",
+    perMonth: "جنيه شهريا", priceNote: "أسعار مبدئية قابلة للتعديل من الإدارة، الدفع الإلكتروني لسه مش موصول.",
+    runsUsed: (used, quota) => quota < 0
+      ? `تشغيلات الشهر: ${used} من غير حد`
+      : `تشغيلات الشهر: ${used} من ${quota}`,
+    remaining: (n) => n === null ? "المتبقي: من غير حد" : `المتبقي: ${n} تشغيل`,
+    tokensUsed: (n) => `توكن الشهر: ${n}`,
+    currentPlan: "باقتك الحالية", upgrade: "اطلب الترقية",
+    featureNames: { video: "فيديو", scene3d: "مشهد 3D", voice: "صوت",
+                    research: "بحث بالمصادر", priority: "أولوية" },
+    planLine: (p) => `${p.runs_per_month < 0 ? "تشغيلات من غير حد" : p.runs_per_month + " تشغيل شهريا"}، ميزانية ${p.token_budget_per_run} توكن للتشغيل، حفظ المخرجات ${p.retention_days} يوم`,
+    statUsers: "المستخدمون", statPaid: "مستخدمون مدفوعون",
+    statRevenue: "إيراد شهري تقديري (جنيه)",
+    statRuns: "تشغيلات الشهر", statTokens: "توكن الشهر",
+    statCost: "تكلفة الموديل الشهر",
+    save: "حفظ", assignPlan: "الباقة",
   },
   en: {
     title: "Ten Agent Team",
@@ -82,6 +120,12 @@ const STRINGS = {
     voiceUnsupported: "This browser does not support voice input. Typing works fine.",
     voiceError: "We could not hear that clearly. Try again or type the goal.",
     welcome: "Welcome. Type your goal or press Speak and say it, and the team will work on it and bring the result right back here.",
+    examplesLabel: "Or try a ready goal:",
+    examples: [
+      "Build a launch package for a test product: plan, design, landing page, vertical captioned video, review and cost",
+      "Prepare a landing page for a consulting service with design and review",
+      "Make a short vertical captioned video for a new product launch",
+    ],
     needGoal: "Write the goal first.",
     started: "Got it, we started working on your goal.",
     working: (done, total, stages) =>
@@ -114,6 +158,39 @@ const STRINGS = {
     acceptance: "Run full acceptance scenario",
     langBtn: "العربية", idle: "ready", stale: "Last updated",
     noRun: "No run yet.",
+    modelOn: (model, source) => source === "ollama"
+      ? `Model connected: ${model} via Ollama on this machine.`
+      : `Model connected: ${model}.`,
+    modelOff: "Template mode: no model connected, results come from templates. Start Ollama on this machine, or set TEAM_MODEL_BASE_URL and TEAM_MODEL_NAME, so the team writes with a real model.",
+    modelRunLine: (model) => `Written by model: ${model}`,
+    templateRunLine: "Written in template mode, no model was connected.",
+    navChat: "Chat", navAccount: "My account", navAdmin: "Admin panel",
+    logout: "Log out", login: "Log in", register: "Create account",
+    haveAccount: "I have an account, log in",
+    setupTitle: "Set up the admin account",
+    setupSub: "First time here. Create the admin account, then users can register.",
+    loginTitle: "Log in", registerTitle: "Create your account",
+    authSub: "Your account keeps your runs, plan, and usage limits.",
+    authName: "Name", authEmail: "Email", authPassword: "Password",
+    account: "My account", plans: "Plans", history: "My runs",
+    admin: "Admin panel", adminUsers: "Users",
+    adminPlans: "Edit plans", adminRuns: "Recent runs",
+    perMonth: "EGP per month",
+    priceNote: "Placeholder prices, editable by the admin. Online payment is not connected yet.",
+    runsUsed: (used, quota) => quota < 0
+      ? `Runs this month: ${used}, unlimited`
+      : `Runs this month: ${used} of ${quota}`,
+    remaining: (n) => n === null ? "Remaining: unlimited" : `Remaining: ${n} runs`,
+    tokensUsed: (n) => `Tokens this month: ${n}`,
+    currentPlan: "Your current plan", upgrade: "Request upgrade",
+    featureNames: { video: "Video", scene3d: "3D scene", voice: "Voice",
+                    research: "Cited research", priority: "Priority" },
+    planLine: (p) => `${p.runs_per_month < 0 ? "Unlimited runs" : p.runs_per_month + " runs per month"}, ${p.token_budget_per_run} token budget per run, ${p.retention_days} day artifact retention`,
+    statUsers: "Users", statPaid: "Paid users",
+    statRevenue: "Estimated monthly revenue (EGP)",
+    statRuns: "Runs this month", statTokens: "Tokens this month",
+    statCost: "Model cost this month",
+    save: "Save", assignPlan: "Plan",
   },
 };
 
@@ -140,7 +217,11 @@ async function api(path, options) {
     ...options,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || res.statusText);
+  if (!res.ok) {
+    const err = new Error(data.error_ar || data.error || res.statusText);
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -153,6 +234,26 @@ function addBubble(who, text) {
   $("chat").append(div);
   div.scrollIntoView({ behavior: "smooth", block: "end" });
   return div;
+}
+
+function renderExamples() {
+  const s = STRINGS[lang];
+  const box = $("examples");
+  if (!box || box.dataset.done) return;
+  box.innerHTML = `<p class="muted examples-label">${esc(s.examplesLabel)}</p>` +
+    s.examples.map((goal) =>
+      `<button type="button" class="example-chip">${esc(goal)}</button>`
+    ).join("");
+  box.querySelectorAll(".example-chip").forEach((chip) =>
+    chip.addEventListener("click", () => {
+      $("goal").value = chip.textContent;
+      sendGoal();
+    }));
+}
+
+function hideExamples() {
+  const box = $("examples");
+  if (box) { box.dataset.done = "1"; box.innerHTML = ""; }
 }
 
 function addHtmlBubble(who, html) {
@@ -209,6 +310,11 @@ async function renderResultCards(data) {
   const output = data.output || {};
   let summary = `<p><strong>${esc(s.summaryLine(
     output.tasks_done ?? 0, output.tasks_total ?? 0))}</strong></p>`;
+  const runModel = data.run && data.run.summary && data.run.summary.model;
+  if (runModel) {
+    summary += `<p class="muted">${esc(runModel.mode === "model"
+      ? s.modelRunLine(runModel.model) : s.templateRunLine)}</p>`;
+  }
   if (output.folder) {
     summary += `<p class="muted">${esc(s.outputFolder)}: ` +
       `<span dir="ltr">${esc(output.folder)}</span></p>`;
@@ -300,8 +406,13 @@ async function renderResultCards(data) {
         ? s.reviewApproved : s.reviewChanges;
       if (parsed.reason) line += ` ${parsed.reason}`;
     } catch (e) { /* card still links the file */ }
+    let body = line ? `<p>${esc(line)}</p>` : "";
+    const notes = byName("review_notes.md");
+    if (notes) {
+      body += `<p class="excerpt">${esc(plainExcerpt(await artifactText(notes)))}</p>`;
+    }
     cards.push(resultCard(s.cardReview,
-      (line ? `<p>${esc(line)}</p>` : "") + fileLinks(review)));
+      body + fileLinks(review) + (notes ? fileLinks(notes) : "")));
   }
 
   const ledger = data.ledger || {};
@@ -341,7 +452,7 @@ function renderChatApprovals(data) {
           <button type="button" data-chat-reject="${esc(a.id)}">${esc(s.reject)}</button>
         </span>
       </div>`).join("");
-  if (!approvalsBubble) approvalsBubble = addHtmlBubble("team", html);
+  if (!approvalsBubble) approvalsBubble = addHtmlBubble("team approval", html);
   else approvalsBubble.innerHTML = html;
   approvalsBubble.querySelectorAll("[data-chat-approve]").forEach((b) =>
     b.addEventListener("click", () => decide(b.dataset.chatApprove, "approve")));
@@ -364,6 +475,17 @@ function renderAgents(statusByAgent) {
       <span class="badge ${esc(statusByAgent[a.name] || "idle")}">${esc(statusByAgent[a.name] || s.idle)}</span><br>
       <span>${esc(a.skills.join(", "))}</span>
     </div>`).join("");
+}
+
+async function loadModelStatus() {
+  const s = STRINGS[lang];
+  try {
+    const data = await api("/api/model");
+    $("model-status").textContent = data.mode === "model"
+      ? s.modelOn(data.model, data.source) : s.modelOff;
+  } catch (e) {
+    $("model-status").textContent = "";
+  }
 }
 
 async function loadAgents() {
@@ -434,8 +556,9 @@ async function refreshRun() {
     renderChatApprovals(data);
     if (status === "running" || status === "paused") {
       const text = status === "paused" ? s.pausedMsg : progressText(data);
-      if (!progressBubble) progressBubble = addBubble("team", text);
+      if (!progressBubble) progressBubble = addBubble("team working", text);
       else progressBubble.textContent = text;
+      progressBubble.classList.toggle("working", status === "running");
       $("status").textContent = text;
     } else if (["done", "failed", "cancelled"].includes(status)) {
       if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
@@ -443,6 +566,8 @@ async function refreshRun() {
         : status === "failed" ? s.failedMsg : s.cancelledMsg;
       if (progressBubble) {
         progressBubble.textContent = finalText;
+        progressBubble.classList.remove("working");
+        if (status === "failed") progressBubble.classList.add("error");
         progressBubble = null;
       } else {
         addBubble("team", finalText);
@@ -490,6 +615,7 @@ async function sendGoal() {
   const s = STRINGS[lang];
   const goal = $("goal").value.trim();
   if (!goal) { $("status").textContent = s.needGoal; return; }
+  hideExamples();
   addBubble("user", goal);
   $("goal").value = "";
   addBubble("team", s.started);
@@ -500,7 +626,7 @@ async function sendGoal() {
     });
     if (data.run_id) watch(data.run_id);
   } catch (e) {
-    addBubble("team", String(e.message || e));
+    addBubble("team error", String(e.message || e));
   }
 }
 
@@ -569,6 +695,8 @@ function applyLang() {
   $("acceptance-btn").textContent = s.acceptance;
   $("lang-btn").textContent = s.langBtn;
   renderAgents({});
+  renderExamples();
+  loadModelStatus();
   if (currentRun) refreshRun();
 }
 
@@ -598,7 +726,244 @@ $("lang-btn").addEventListener("click", () => {
   applyLang();
 });
 
+// ---------- accounts and panels ----------
+
+let currentUser = null;
+let currentPlan = null;
+let authMode = "login";
+
+function showPanel(name) {
+  $("chat-card").hidden = name !== "chat";
+  $("tech-details").hidden = name !== "chat" || !currentUser;
+  $("account-card").hidden = name !== "account";
+  $("admin-card").hidden = name !== "admin";
+  if (name === "account") loadAccount();
+  if (name === "admin") loadAdmin();
+}
+
+function applyAuthState() {
+  const s = STRINGS[lang];
+  $("auth-card").hidden = Boolean(currentUser);
+  $("chat-card").hidden = !currentUser;
+  $("tech-details").hidden = !currentUser;
+  $("account-card").hidden = true;
+  $("admin-card").hidden = true;
+  $("logout-btn").hidden = !currentUser;
+  $("voice-btn").disabled = Boolean(currentUser && currentPlan
+    && currentUser.role !== "admin"
+    && !(currentPlan.features || {}).voice);
+  $("nav-admin").hidden = !(currentUser && currentUser.role === "admin");
+  $("nav-chat").textContent = s.navChat;
+  $("nav-account").textContent = s.navAccount;
+  $("nav-admin").textContent = s.navAdmin;
+  $("logout-btn").textContent = s.logout;
+  $("t-account").textContent = s.account;
+  $("t-plans").textContent = s.plans;
+  $("t-history").textContent = s.history;
+  $("t-admin").textContent = s.admin;
+  $("t-admin-users").textContent = s.adminUsers;
+  $("t-admin-plans").textContent = s.adminPlans;
+  $("t-admin-runs").textContent = s.adminRuns;
+  $("t-auth-name").textContent = s.authName;
+  $("t-auth-email").textContent = s.authEmail;
+  $("t-auth-password").textContent = s.authPassword;
+  if (!currentUser) {
+    $("auth-title").textContent = authMode === "setup" ? s.setupTitle
+      : authMode === "register" ? s.registerTitle : s.loginTitle;
+    $("auth-subtitle").textContent =
+      authMode === "setup" ? s.setupSub : s.authSub;
+    $("auth-submit").textContent = authMode === "login" ? s.login
+      : authMode === "setup" ? s.setupTitle : s.register;
+    $("auth-toggle").textContent =
+      authMode === "login" ? s.register : s.haveAccount;
+    $("auth-toggle").hidden = authMode === "setup";
+    $("auth-name").closest("form").querySelectorAll(
+      "#auth-name, #t-auth-name").forEach((el) => {
+        el.style.display = authMode === "login" ? "none" : "";
+      });
+  }
+}
+
+async function loadMe() {
+  try {
+    const data = await api("/api/auth/me");
+    currentUser = data.user;
+    currentPlan = data.plan;
+    if (!currentUser && data.setup_needed) authMode = "setup";
+  } catch (e) {
+    currentUser = null;
+  }
+  applyAuthState();
+  const path = window.location.pathname;
+  if (currentUser && path === "/admin" && currentUser.role === "admin") {
+    showPanel("admin");
+  } else if (currentUser && path === "/account") {
+    showPanel("account");
+  }
+}
+
+function planCard(plan, currentCode) {
+  const s = STRINGS[lang];
+  const name = lang === "ar" ? plan.name_ar : plan.name_en;
+  const features = Object.entries(plan.features || {})
+    .filter(([, on]) => on)
+    .map(([key]) => s.featureNames[key] || key).join("، ");
+  const current = plan.code === currentCode;
+  return `<article class="plan-card${current ? " current" : ""}">
+    <h4>${esc(name)}</h4>
+    <p class="plan-price">${esc(plan.price_egp)} <small>${esc(s.perMonth)}</small></p>
+    <p>${esc(s.planLine(plan))}</p>
+    <p class="muted">${esc(features)}</p>
+    ${current ? `<p><strong>${esc(s.currentPlan)}</strong></p>`
+      : `<button type="button" data-upgrade="${esc(plan.code)}">${esc(s.upgrade)}</button>`}
+  </article>`;
+}
+
+async function loadAccount() {
+  const s = STRINGS[lang];
+  try {
+    const data = await api("/api/account");
+    const plan = data.plan || {};
+    const quota = plan.runs_per_month ?? 0;
+    const pct = quota > 0
+      ? Math.min(100, Math.round(data.usage.runs / quota * 100)) : 0;
+    $("account-body").innerHTML = `
+      <p><strong>${esc(data.user.name)}</strong>
+      <span class="muted" dir="ltr">${esc(data.user.email)}</span></p>
+      <p>${esc(s.currentPlan)}: <strong>${esc(lang === "ar" ? plan.name_ar : plan.name_en)}</strong>
+      (${esc(plan.price_egp)} ${esc(s.perMonth)})</p>
+      <p>${esc(s.runsUsed(data.usage.runs, quota))}،
+      ${esc(s.remaining(data.remaining_runs))}،
+      ${esc(s.tokensUsed(data.usage.tokens))}</p>
+      ${quota > 0 ? `<div class="usage-bar"><span style="width:${pct}%"></span></div>` : ""}`;
+    $("plans-grid").innerHTML =
+      data.plans.map((p) => planCard(p, plan.code)).join("") +
+      `<p class="muted">${esc(s.priceNote)}</p>`;
+    $("history-list").innerHTML = data.history.map((r) =>
+      `<li><span>${esc(r.goal)}</span>${badge(r.status)}</li>`).join("");
+    document.querySelectorAll("[data-upgrade]").forEach((b) =>
+      b.addEventListener("click", async () => {
+        const res = await api("/api/upgrade-request", {
+          method: "POST",
+          body: JSON.stringify({ plan_code: b.dataset.upgrade }),
+        });
+        b.textContent = res.message_ar || "OK";
+        b.disabled = true;
+      }));
+  } catch (e) {
+    $("account-body").textContent = String(e.message || e);
+  }
+}
+
+async function loadAdmin() {
+  const s = STRINGS[lang];
+  try {
+    const [overview, users, plans] = await Promise.all([
+      api("/api/admin/overview"), api("/api/admin/users"),
+      api("/api/admin/plans"),
+    ]);
+    const stats = [
+      [s.statUsers, overview.users], [s.statPaid, overview.paid_users],
+      [s.statRevenue, overview.revenue_estimate_egp],
+      [s.statRuns, overview.runs_this_month],
+      [s.statTokens, overview.tokens_this_month],
+      [s.statCost, overview.model_cost_this_month],
+    ];
+    $("admin-stats").innerHTML = stats.map(([label, value]) =>
+      `<div class="stat-card"><strong>${esc(value)}</strong>` +
+      `<span>${esc(label)}</span></div>`).join("") +
+      `<p class="muted">${esc(overview.model.detail || "")}</p>`;
+    $("admin-users").innerHTML = users.map((u) => `
+      <div class="admin-row">
+        <span><strong>${esc(u.name)}</strong>
+        <small dir="ltr">${esc(u.email)}</small>
+        <small>${esc(u.role)}، ${esc(s.runsUsed(u.usage.runs, -1))}</small></span>
+        <label>${esc(s.assignPlan)}
+          <select data-user-plan="${esc(u.id)}">
+            ${plans.map((p) => `<option value="${esc(p.code)}"${
+              p.code === u.plan_code ? " selected" : ""}>${
+              esc(lang === "ar" ? p.name_ar : p.name_en)}</option>`).join("")}
+          </select>
+        </label>
+      </div>`).join("");
+    document.querySelectorAll("[data-user-plan]").forEach((sel) =>
+      sel.addEventListener("change", async () => {
+        await api(`/api/admin/users/${sel.dataset.userPlan}/plan`, {
+          method: "POST",
+          body: JSON.stringify({ plan_code: sel.value }),
+        });
+        loadAdmin();
+      }));
+    $("admin-plans").innerHTML = plans.map((p) => `
+      <form class="admin-row" data-plan-form="${esc(p.code)}">
+        <strong>${esc(lang === "ar" ? p.name_ar : p.name_en)}</strong>
+        <label>${esc(s.perMonth)}
+          <input type="number" name="price_egp" value="${esc(p.price_egp)}" min="0"></label>
+        <label>runs
+          <input type="number" name="runs_per_month" value="${esc(p.runs_per_month)}"></label>
+        <label>tokens
+          <input type="number" name="token_budget_per_run" value="${esc(p.token_budget_per_run)}" min="1000"></label>
+        <button type="submit">${esc(s.save)}</button>
+      </form>`).join("");
+    document.querySelectorAll("[data-plan-form]").forEach((form) =>
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const data = Object.fromEntries(new FormData(form).entries());
+        for (const key of Object.keys(data)) data[key] = Number(data[key]);
+        await api(`/api/admin/plans/${form.dataset.planForm}`, {
+          method: "POST", body: JSON.stringify(data),
+        });
+        loadAdmin();
+      }));
+    $("admin-runs").innerHTML = overview.recent_runs.map((r) =>
+      `<li><span dir="ltr">${esc(r.user_email || "-")}</span>` +
+      `<span>${esc(r.plan_code || "-")}، ${esc(r.tokens)} tokens</span>` +
+      `${badge(r.status)}</li>`).join("");
+  } catch (e) {
+    $("admin-stats").textContent = String(e.message || e);
+  }
+}
+
+$("auth-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const path = authMode === "setup" ? "/api/setup"
+    : authMode === "register" ? "/api/register" : "/api/login";
+  try {
+    const data = await api(path, {
+      method: "POST",
+      body: JSON.stringify({
+        name: $("auth-name").value,
+        email: $("auth-email").value,
+        password: $("auth-password").value,
+      }),
+    });
+    currentUser = data.user;
+    currentPlan = data.plan;
+    $("auth-error").textContent = "";
+    applyAuthState();
+    loadAgents();
+    loadModelStatus();
+  } catch (e) {
+    $("auth-error").textContent = String(e.message || e);
+  }
+});
+$("auth-toggle").addEventListener("click", () => {
+  authMode = authMode === "login" ? "register" : "login";
+  applyAuthState();
+});
+$("logout-btn").addEventListener("click", async () => {
+  await api("/api/logout", { method: "POST", body: "{}" }).catch(() => {});
+  currentUser = null;
+  authMode = "login";
+  applyAuthState();
+});
+$("nav-chat").addEventListener("click", () => showPanel("chat"));
+$("nav-account").addEventListener("click", () => showPanel("account"));
+$("nav-admin").addEventListener("click", () => showPanel("admin"));
+
 applyLang();
-loadAgents();
 setupVoice();
 addBubble("team", STRINGS[lang].welcome);
+loadMe().then(() => {
+  if (currentUser) loadAgents();
+});

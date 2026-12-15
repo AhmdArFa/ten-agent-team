@@ -10,16 +10,23 @@ from pathlib import Path
 from urllib.parse import quote, urlparse
 
 from .agents import build_agents
+from .auth import (SESSION_DAYS, hash_password, new_session_token,
+                   session_token_hash, verify_password)
+from .plans import check_run_allowed
+from .providers import model_status
 from .store import Store
-from .workflows import run_acceptance, run_goal
+from .workflows import route_goal, run_acceptance, run_goal
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/account": ("index.html", "text/html; charset=utf-8"),
+    "/admin": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
+SESSION_COOKIE = "team_session"
 
 
 class App:
@@ -28,6 +35,17 @@ class App:
         self.contexts: dict = {}
         self.agents = build_agents()
         self.access_token = os.environ.get("TEAM_ACCESS_TOKEN", "")
+        self._bootstrap_admin()
+
+    def _bootstrap_admin(self):
+        """First admin from env, only when no account exists yet."""
+        email = os.environ.get("TEAM_ADMIN_EMAIL", "").strip()
+        password = os.environ.get("TEAM_ADMIN_PASSWORD", "")
+        if email and password and self.store.user_count() == 0:
+            self.store.create_user(
+                email, os.environ.get("TEAM_ADMIN_NAME", "Admin"),
+                hash_password(password), role="admin",
+                plan_code="platinum")
 
     def _start(self, fn) -> dict:
         holder: dict = {}
@@ -50,9 +68,11 @@ class App:
             time.sleep(0.02)
         return {"status": "starting"}
 
-    def start_goal(self, goal: str, budget: int) -> dict:
+    def start_goal(self, goal: str, budget: int,
+                   user_id: str | None = None) -> dict:
         return self._start(
-            lambda holder: run_goal(self.store, goal, budget, ctx_holder=holder))
+            lambda holder: run_goal(self.store, goal, budget,
+                                    ctx_holder=holder, user_id=user_id))
 
     def start_acceptance(self, budget: int) -> dict:
         return self._start(
@@ -66,27 +86,80 @@ def make_handler(app: App):
         def log_message(self, fmt, *args):
             pass  # keep logs clean, audit lives in the store
 
-        def _authorized(self) -> bool:
-            if not app.access_token:
-                return True
-            header = self.headers.get("X-Team-Token", "")
-            cookie = self.headers.get("Cookie", "")
-            return header == app.access_token or f"team_token={app.access_token}" in cookie
+        def _session_token(self) -> str:
+            for part in self.headers.get("Cookie", "").split(";"):
+                name, _, value = part.strip().partition("=")
+                if name == SESSION_COOKIE:
+                    return value
+            return ""
+
+        def _current_user(self) -> dict | None:
+            # Legacy operator token still works and acts as admin.
+            if app.access_token and \
+                    self.headers.get("X-Team-Token", "") == app.access_token:
+                return {"id": "operator", "email": "operator",
+                        "name": "Operator", "role": "admin",
+                        "plan_code": "platinum", "active": True}
+            token = self._session_token()
+            if not token:
+                return None
+            return app.store.user_for_session(session_token_hash(token))
+
+        def _require_user(self) -> dict | None:
+            user = self._current_user()
+            if not user:
+                self._json(401, {"error": "login required",
+                                 "error_ar": "سجل دخولك الأول."})
+            return user
+
+        def _require_admin(self) -> dict | None:
+            user = self._require_user()
+            if user and user["role"] != "admin":
+                self._json(403, {"error": "admin only",
+                                 "error_ar": "الصفحة دي للإدارة بس."})
+                return None
+            return user
+
+        def _owns_run(self, user: dict, run: dict) -> bool:
+            return user["role"] == "admin" or run.get("user_id") == user["id"]
 
         def _send(self, code: int, body: bytes, content_type: str,
-                  disposition: str | None = None):
+                  disposition: str | None = None,
+                  cookie: str | None = None):
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
             if disposition:
                 self.send_header("Content-Disposition", disposition)
+            if cookie:
+                self.send_header("Set-Cookie", cookie)
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_artifact_file(self, artifact_id: str, download: bool):
+        def _session_cookie(self, token: str) -> str:
+            return (f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; "
+                    f"SameSite=Lax; Max-Age={SESSION_DAYS * 86400}")
+
+        def _login_response(self, user: dict, code: int = 200):
+            token = new_session_token()
+            app.store.create_session(
+                user["id"], session_token_hash(token),
+                time.time() + SESSION_DAYS * 86400)
+            body = json.dumps(
+                {"user": user, "plan": app.store.get_plan(user["plan_code"])},
+                ensure_ascii=False).encode("utf-8")
+            self._send(code, body, "application/json; charset=utf-8",
+                       cookie=self._session_cookie(token))
+
+        def _send_artifact_file(self, artifact_id: str, download: bool,
+                                user: dict):
             art = app.store.artifact_file(artifact_id)
             if not art or not art["exists"]:
+                self._json(404, {"error": "artifact not found"})
+                return
+            run = app.store.get_run(art["run_id"])
+            if not run or not self._owns_run(user, run):
                 self._json(404, {"error": "artifact not found"})
                 return
             name = art["name"]
@@ -123,9 +196,6 @@ def make_handler(app: App):
                 else:
                     self._json(404, {"error": "ui not built"})
                 return
-            if not self._authorized():
-                self._json(401, {"error": "unauthorized: set X-Team-Token header"})
-                return
             try:
                 self._route_get(path)
             except Exception as e:  # noqa: BLE001
@@ -134,21 +204,82 @@ def make_handler(app: App):
         def _route_get(self, path: str):
             store = app.store
             if path == "/api/health":
-                self._json(200, {"ok": True, "agents": len(app.agents)})
+                self._json(200, {"ok": True, "agents": len(app.agents),
+                                 "model": model_status(),
+                                 "setup_needed": store.user_count() == 0})
+                return
+            if path == "/api/model":
+                self._json(200, model_status())
+                return
+            if path == "/api/plans":
+                self._json(200, store.list_plans())
+                return
+            if path == "/api/auth/me":
+                user = self._current_user()
+                self._json(200, {
+                    "setup_needed": store.user_count() == 0,
+                    "user": user,
+                    "plan": store.get_plan(user["plan_code"]) if user else None,
+                })
+                return
+            if path.startswith("/api/admin/"):
+                if not self._require_admin():
+                    return
+                if path == "/api/admin/overview":
+                    self._json(200, {**store.admin_overview(),
+                                     "model": model_status(),
+                                     "agents": len(app.agents)})
+                elif path == "/api/admin/users":
+                    users = []
+                    for u in store.list_users():
+                        users.append({**u,
+                                      "usage": store.usage_this_period(u["id"])})
+                    self._json(200, users)
+                elif path == "/api/admin/plans":
+                    self._json(200, store.list_plans())
+                else:
+                    self._json(404, {"error": "not found"})
+                return
+            user = self._require_user()
+            if not user:
+                return
+            if path == "/api/account":
+                plan = store.get_plan(user["plan_code"])
+                usage = store.usage_this_period(user["id"])
+                quota = plan["runs_per_month"] if plan else 0
+                self._json(200, {
+                    "user": user, "plan": plan, "usage": usage,
+                    "remaining_runs": None if quota < 0
+                    else max(0, quota - usage["runs"]),
+                    "plans": store.list_plans(),
+                    "history": store.list_runs(20, user_id=user["id"])
+                    if user["role"] != "admin"
+                    else store.list_runs(20),
+                })
             elif path == "/api/agents":
                 self._json(200, [a.contract.to_dict()
                                  for a in app.agents.values()])
             elif path == "/api/runs":
-                self._json(200, store.list_runs())
+                self._json(200, store.list_runs(
+                    user_id=None if user["role"] == "admin" else user["id"]))
             elif path == "/api/approvals":
-                self._json(200, store.list_approvals())
+                approvals = store.list_approvals()
+                if user["role"] != "admin":
+                    own = {r["id"] for r in
+                           store.list_runs(200, user_id=user["id"])}
+                    approvals = [a for a in approvals
+                                 if a["run_id"] in own]
+                self._json(200, approvals)
             elif path == "/api/memory":
+                if user["role"] != "admin":
+                    self._json(403, {"error": "admin only"})
+                    return
                 self._json(200, store.memory_list())
             elif path.startswith("/api/runs/"):
                 parts = path.strip("/").split("/")
                 run_id = parts[2]
                 run = store.get_run(run_id)
-                if not run:
+                if not run or not self._owns_run(user, run):
                     self._json(404, {"error": "run not found"})
                     return
                 if len(parts) == 3:
@@ -187,10 +318,12 @@ def make_handler(app: App):
                 artifact_id = parts[2]
                 if len(parts) == 4 and parts[3] in ("view", "download"):
                     self._send_artifact_file(
-                        artifact_id, download=parts[3] == "download")
+                        artifact_id, download=parts[3] == "download",
+                        user=user)
                     return
                 art = store.read_artifact(artifact_id)
-                if not art:
+                run = store.get_run(art["run_id"]) if art else None
+                if not art or not run or not self._owns_run(user, run):
                     self._json(404, {"error": "artifact not found"})
                 else:
                     art["view_url"] = f"/api/artifacts/{artifact_id}/view"
@@ -224,25 +357,145 @@ def make_handler(app: App):
 
         def do_POST(self):
             path = urlparse(self.path).path
-            if not self._authorized():
-                self._json(401, {"error": "unauthorized: set X-Team-Token header"})
-                return
             try:
                 body = self._body()
                 self._route_post(path, body)
             except Exception as e:  # noqa: BLE001
                 self._json(400, {"error": f"{type(e).__name__}: {e}"})
 
+        def _credentials(self, body: dict):
+            email = str(body.get("email", "")).strip().lower()
+            password = str(body.get("password", ""))
+            name = str(body.get("name", "")).strip()
+            if "@" not in email or len(password) < 8:
+                self._json(400, {
+                    "error": "valid email and password of 8+ chars required",
+                    "error_ar": "اكتب بريد صحيح وكلمة سر 8 حروف على الأقل."})
+                return None
+            return email, password, name
+
         def _route_post(self, path: str, body: dict):
             store = app.store
-            if path == "/api/runs":
+            # Public account routes.
+            if path in ("/api/setup", "/api/register"):
+                creds = self._credentials(body)
+                if not creds:
+                    return
+                email, password, name = creds
+                if path == "/api/setup":
+                    if store.user_count() > 0:
+                        self._json(409, {"error": "setup already done",
+                                         "error_ar": "الإعداد اتعمل قبل كده."})
+                        return
+                    user = store.create_user(
+                        email, name or "Admin", hash_password(password),
+                        role="admin", plan_code="platinum")
+                else:
+                    if store.user_count() == 0:
+                        self._json(409, {
+                            "error": "setup required first",
+                            "error_ar": "لازم إعداد حساب الإدارة الأول."})
+                        return
+                    if store.get_user_by_email(email):
+                        self._json(409, {"error": "email already registered",
+                                         "error_ar": "البريد ده مسجل قبل كده."})
+                        return
+                    user = store.create_user(
+                        email, name or email.split("@")[0],
+                        hash_password(password), role="user",
+                        plan_code="free")
+                self._login_response(user, code=201)
+                return
+            if path == "/api/login":
+                email = str(body.get("email", "")).strip().lower()
+                record = store.get_user_by_email(email, with_hash=True)
+                if not record or not verify_password(
+                        str(body.get("password", "")),
+                        record["password_hash"]):
+                    self._json(401, {"error": "invalid credentials",
+                                     "error_ar": "البريد أو كلمة السر غلط."})
+                    return
+                self._login_response(store.get_user(record["id"]))
+                return
+            if path == "/api/logout":
+                token = self._session_token()
+                if token:
+                    store.delete_session(session_token_hash(token))
+                body_bytes = json.dumps({"ok": True}).encode("utf-8")
+                self._send(200, body_bytes,
+                           "application/json; charset=utf-8",
+                           cookie=f"{SESSION_COOKIE}=; Path=/; HttpOnly; "
+                                  "SameSite=Lax; Max-Age=0")
+                return
+            # Admin routes.
+            if path.startswith("/api/admin/"):
+                if not self._require_admin():
+                    return
+                parts = path.strip("/").split("/")
+                if len(parts) == 5 and parts[2] == "users" \
+                        and parts[4] == "plan":
+                    plan_code = str(body.get("plan_code", ""))
+                    if not store.get_plan(plan_code):
+                        self._json(400, {"error": "unknown plan"})
+                        return
+                    updated = store.set_user_plan(parts[3], plan_code)
+                    if not updated:
+                        self._json(404, {"error": "user not found"})
+                        return
+                    store.audit("system", "admin", "plan_assigned",
+                                f"{updated['email']} -> {plan_code}")
+                    self._json(200, updated)
+                elif len(parts) == 4 and parts[2] == "plans":
+                    updated = store.update_plan(parts[3], body)
+                    if not updated:
+                        self._json(404, {"error": "plan not found"})
+                        return
+                    store.audit("system", "admin", "plan_edited", parts[3])
+                    self._json(200, updated)
+                else:
+                    self._json(404, {"error": "not found"})
+                return
+            user = self._require_user()
+            if not user:
+                return
+            if path == "/api/upgrade-request":
+                plan_code = str(body.get("plan_code", ""))
+                store.audit("system", user["email"], "upgrade_request",
+                            f"wants plan {plan_code}")
+                self._json(200, {
+                    "ok": True,
+                    "message_ar": "وصل طلب الترقية للإدارة. الدفع الإلكتروني "
+                                  "لسه مش موصول، الإدارة هتفعلك الباقة."})
+            elif path == "/api/runs":
                 goal = str(body.get("goal", "")).strip()
                 if not goal:
-                    self._json(400, {"error": "goal is required"})
+                    self._json(400, {"error": "goal is required",
+                                     "error_ar": "اكتب الهدف الأول."})
                     return
+                plan = store.get_plan(user["plan_code"]) or {}
                 budget = int(body.get("budget_tokens", 200000))
-                self._json(202, app.start_goal(goal, budget))
+                if user["role"] != "admin":
+                    usage = store.usage_this_period(user["id"])
+                    gate = check_run_allowed(
+                        plan, route_goal(goal)["agents"], usage["runs"],
+                        store.list_plans())
+                    if not gate["allowed"]:
+                        self._json(403, {
+                            "error": "plan limit", "code": gate["code"],
+                            "error_ar": gate["reason_ar"],
+                            "upgrade_to": gate.get("upgrade_to"),
+                            "plan": plan})
+                        return
+                    budget = min(budget,
+                                 plan.get("token_budget_per_run", budget))
+                self._json(202, app.start_goal(
+                    goal, budget,
+                    user_id=None if user["id"] == "operator" else user["id"]))
             elif path == "/api/acceptance":
+                if user["role"] != "admin":
+                    self._json(403, {"error": "admin only",
+                                     "error_ar": "اختبار القبول للإدارة بس."})
+                    return
                 budget = int(body.get("budget_tokens", 200000))
                 self._json(202, app.start_acceptance(budget))
             elif path.startswith("/api/approvals/"):
@@ -251,14 +504,25 @@ def make_handler(app: App):
                 if action not in ("approve", "reject"):
                     self._json(404, {"error": "not found"})
                     return
+                approval = next(
+                    (a for a in store.list_approvals()
+                     if a["id"] == approval_id), None)
+                run = store.get_run(approval["run_id"]) if approval else None
+                if not approval or not run or not self._owns_run(user, run):
+                    self._json(404, {"error": "approval not found"})
+                    return
                 result = store.decide_approval(
                     approval_id, action == "approve",
-                    decided_by=str(body.get("decided_by", "owner")),
+                    decided_by=user["email"],
                     reason=str(body.get("reason", "")))
                 self._json(200, result)
             elif path.startswith("/api/runs/"):
                 parts = path.strip("/").split("/")
                 run_id, action = parts[2], parts[3]
+                run = store.get_run(run_id)
+                if not run or not self._owns_run(user, run):
+                    self._json(404, {"error": "run not found"})
+                    return
                 ctx = app.contexts.get(run_id)
                 if action == "pause":
                     if ctx:
@@ -279,6 +543,9 @@ def make_handler(app: App):
                 store.audit(run_id, "owner", "remote_control", action)
                 self._json(200, {"run_id": run_id, "action": action})
             elif path == "/api/memory":
+                if user["role"] != "admin":
+                    self._json(403, {"error": "admin only"})
+                    return
                 mid = store.memory_set(
                     str(body.get("scope", "user")),
                     str(body.get("key", "")),
@@ -289,8 +556,7 @@ def make_handler(app: App):
 
         def do_DELETE(self):
             path = urlparse(self.path).path
-            if not self._authorized():
-                self._json(401, {"error": "unauthorized"})
+            if not self._require_admin():
                 return
             if path.startswith("/api/memory/"):
                 app.store.memory_delete(path.strip("/").split("/")[2])

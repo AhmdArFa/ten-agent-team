@@ -9,10 +9,12 @@ English, by typing or by voice.
 Built with Python 3.12 standard library only, plus vanilla HTML, CSS, and
 JavaScript. No pip installs. No build step. One command to run.
 
-> Status: first complete working version. The acceptance scenario runs end
-> to end with a deterministic mock model provider, no network and no API
-> key. A real model can be connected through any OpenAI compatible
-> endpoint. See [Honest limitations](#honest-limitations).
+> Status: working product build. Real model generation through local
+> Ollama auto detection or any OpenAI compatible endpoint, with a clearly
+> labelled template fallback when no model is reachable. Local accounts,
+> four subscription plans with enforced quotas, a user panel, and an
+> admin panel. No real payment processing yet. See
+> [Honest limitations](#honest-limitations).
 
 ## Quick start
 
@@ -26,9 +28,13 @@ On Windows PowerShell, use `py run.py` instead of `python3 run.py` if
 `python3` is not on your PATH. To update an existing clone: stop the
 server with Ctrl+C, run `git pull`, then start it again.
 
-Open http://127.0.0.1:8765 in your browser. The chat starts in Arabic
-with full RTL, and one button switches it to English. Type your goal or
-press the speak button, send, and the result cards come back in the chat.
+Open http://127.0.0.1:8765 in your browser. The first visit asks you to
+create the admin account. After that, users register on the free plan,
+and the admin can assign plans from the admin panel. The chat starts in
+Arabic with full RTL, and one button switches it to English. Type your
+goal or press the speak button, send, and the result cards come back in
+the chat. A model status line under the composer names the connected
+model, or says template mode with a setup hint.
 
 Run the full acceptance scenario from the command line:
 
@@ -47,6 +53,57 @@ Optional Docker:
 ```bash
 docker compose up --build
 ```
+
+## Product overview
+
+Who it is for: an operator who wants to sell or run an AI agent team as a
+service, and customers who want finished work packages without learning
+tools. The user writes or speaks one goal in Arabic or English, for
+example a launch package with a plan, design, landing page, vertical
+captioned video, review, and cost ledger. The team routes the goal to
+the agents it needs, works behind the scenes, and returns grouped result
+cards in the chat: summary, video player, landing preview, design,
+research, plan, 3D scene, review findings, cost, and downloadable files.
+
+What the operator gains: accounts with roles, four editable plans with
+monthly run quotas, per run token budgets, and feature gates enforced on
+the server before a run starts, an admin panel with users, usage, runs,
+model cost, and a labelled revenue estimate, and a deterministic ledger
+for every model call. Prices are placeholders the admin edits. Online
+payment is not connected yet, so upgrades are requested in the product
+and activated by the admin.
+
+## Accounts, panels, and plans
+
+First run creates the admin through the setup screen, or from
+`TEAM_ADMIN_EMAIL` and `TEAM_ADMIN_PASSWORD` environment variables when
+no account exists yet. Passwords are hashed with PBKDF2 and never stored
+or logged in plaintext. Sessions are random tokens, stored hashed, sent
+as an HttpOnly cookie. Roles are `admin` and `user`. A user only ever
+sees their own runs and artifacts. The admin sees totals and run
+metadata, not passwords and not private content.
+
+User panel: the chat, plus My account with the current plan, usage this
+month, remaining quota, run history, and a plan comparison with an
+upgrade request button. Admin panel at `/admin`: users with plan and
+usage, plan assignment, plan editing, runs and cost overview, revenue
+estimate from plan prices and active paid users (labelled an estimate),
+model status, and system health.
+
+Default plans, prices in EGP per month, all editable by the admin:
+
+| Plan | Price | Runs per month | Token budget per run | Features | Retention |
+|------|-------|----------------|----------------------|----------|-----------|
+| Free | 0 | 10 | 20,000 | Research | 7 days |
+| Silver | 299 | 50 | 60,000 | Video, voice, research | 30 days |
+| Gold | 699 | 200 | 200,000 | Video, 3D, voice, research, priority | 90 days |
+| Platinum | 1,499 | Unlimited | 500,000 | Everything | 365 days |
+
+Limits are enforced in code before a run starts. A goal that needs a
+locked feature, or a user over the monthly quota, gets a clear Arabic
+upgrade message in the chat and no run starts. The token budget of a run
+is capped by the plan. Retention days are the plan policy value shown to
+the user; automatic deletion of old artifacts is not implemented yet.
 
 ## The ten agents
 
@@ -141,10 +198,12 @@ and download URLs, and the agents that ran.
 ## Architecture
 
 ```
-web/                 Control room UI (vanilla HTML, CSS, JS, Arabic RTL + English)
+web/                 Chat, account, and admin panels (vanilla HTML, CSS, JS)
 team/
   models.py          Tasks, agent contracts, deterministic token estimation
-  providers.py       Mock provider + OpenAI compatible provider adapter
+  providers.py       Ollama detection, OpenAI compatible provider, template fallback
+  plans.py           Plan definitions, feature gates, quota checks
+  auth.py            Password hashing and session tokens
   store.py           SQLite state, versioned artifacts, approvals, ledger, audit
   runtime.py         Run context, sandbox execution, DAG orchestrator
   workflows.py       Generic goal run + full acceptance scenario
@@ -182,26 +241,75 @@ More detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 ## Configuration
 
 All configuration is through environment variables. Nothing secret is
-stored in the database, logs, or artifacts.
+stored in the database, logs, or artifacts. API keys are never printed.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `TEAM_HOST` | `127.0.0.1` | Bind address. Local by default. |
 | `TEAM_PORT` | `8765` | HTTP port. |
 | `TEAM_DATA_DIR` | `data` | SQLite database, artifacts, and sandboxes. |
-| `TEAM_ACCESS_TOKEN` | empty | If set, API calls need the `X-Team-Token` header. Set this before exposing the server beyond localhost. |
-| `TEAM_MODEL_BASE_URL` | empty | OpenAI compatible base URL, for example a local model server. Empty means the deterministic mock provider. |
+| `TEAM_ADMIN_EMAIL` | empty | First admin email, used only when no account exists. |
+| `TEAM_ADMIN_PASSWORD` | empty | First admin password, used only when no account exists. |
+| `TEAM_ACCESS_TOKEN` | empty | Legacy operator token. If set, an `X-Team-Token` header acts as admin. |
+| `TEAM_MODEL_BASE_URL` | empty | OpenAI compatible base URL. Takes priority when set with a model name. |
 | `TEAM_MODEL_API_KEY` | empty | API key for the model endpoint. Never logged. |
 | `TEAM_MODEL_NAME` | empty | Model name for the endpoint. |
 | `TEAM_MODEL_COST_PER_1K` | `0` | Cost per 1000 tokens, used by the ledger. |
+| `TEAM_MODEL_TIMEOUT_S` | `120` | Model request timeout in seconds. Ollama defaults to 300. |
+| `TEAM_OLLAMA_MODEL` | empty | Force a specific installed Ollama model. |
+| `TEAM_OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Ollama address for auto detection. |
+| `TEAM_OLLAMA_DISABLE` | empty | Set to `1` to skip Ollama auto detection. |
+| `TEAM_MODEL_MODE` | empty | Set to `template` to force template mode. |
 
-Example with a local OpenAI compatible model server:
+### Connect a real model
 
-```bash
-TEAM_MODEL_BASE_URL=http://127.0.0.1:11434/v1 \
-TEAM_MODEL_NAME=qwen2.5 \
-python3 run.py
+Option 1, local Ollama, nothing to configure. Install Ollama, pull a
+chat model such as Qwen, keep Ollama running, then start the app. On
+Windows PowerShell:
+
+```powershell
+ollama pull qwen2.5
+cd $HOME\ten-agent-team
+py run.py
 ```
+
+The app lists installed models, prefers Qwen, then Llama, Mistral, and
+other chat models, and skips embedding models. The model status line in
+the chat names the detected model. Set `$env:TEAM_OLLAMA_MODEL` before
+`py run.py` to force one installed model.
+
+Option 2, any OpenAI compatible endpoint, hosted or local. In the same
+PowerShell window, before starting:
+
+```powershell
+$env:TEAM_MODEL_BASE_URL = "https://your-endpoint.example/v1"
+$env:TEAM_MODEL_NAME = "your-model-name"
+$env:TEAM_MODEL_API_KEY = "your-key"
+py run.py
+```
+
+The env endpoint takes priority over Ollama. If no model is reachable,
+the app runs in template mode and says so in the chat and in the
+artifacts. It never presents template text as model output. If a model
+call fails mid run, that agent falls back to its labelled template and
+the ledger records the error.
+
+### What the model writes, and what stays deterministic
+
+The model writes language: the Project Manager spec and task breakdown,
+the Designer rationale, Researcher synthesis from provided sources only,
+landing page copy in the goal language, video caption lines, and
+Reviewer notes about the produced artifacts. The Researcher still
+abstains without sources and the model is not even called, so it cannot
+invent evidence. The Reviewer decision stays deterministic from checks.
+
+Code keeps every number and gate: goal routing, the task graph, token
+and cost accounting, budgets and hard stops, plan quotas and feature
+gates, approvals, file operations, design token values, and the ffmpeg
+and Blender jobs. Token usage comes from the API response when reported,
+and is labelled an estimate in the ledger when it is not. Local Ollama
+costs 0. A hosted endpoint costs the recorded tokens times
+`TEAM_MODEL_COST_PER_1K`.
 
 ## Approval and security model
 
@@ -216,12 +324,15 @@ python3 run.py
   contain KEY, TOKEN, SECRET, PASSWORD, AUTH, or CREDENTIAL are removed.
 - Audit log records run creation, approval requests and decisions, remote
   control actions, and exports. Secrets are redacted before storage.
-- The server binds to localhost by default. Set `TEAM_ACCESS_TOKEN`
-  before any wider exposure, and put it behind your own reverse proxy and
-  TLS if you expose it at all.
-- No demo mode, no demo route, no sample accounts. Test fixtures live in
-  `fixtures/` and `tests/` only, and the acceptance product is fictional
-  and labeled as a test run.
+- Accounts are local. Passwords are PBKDF2 hashed with a per user salt.
+  Session tokens are random and stored hashed. Users see only their own
+  runs and artifacts, admin routes reject normal users, and the admin
+  overview carries metadata and totals, not passwords or private content.
+- The server binds to localhost by default. Put it behind your own
+  reverse proxy and TLS before any wider exposure.
+- No demo mode, no demo route, no sample accounts, and no card data
+  anywhere. Test fixtures live in `fixtures/` and `tests/` only, and the
+  acceptance product is fictional and labeled as a test run.
 
 ## API guide
 
@@ -229,8 +340,21 @@ Base URL: `http://127.0.0.1:8765`
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| GET | `/` | Control room UI |
-| GET | `/api/health` | Health and agent count |
+| GET | `/` | Chat UI. `/account` opens the user panel, `/admin` the admin panel |
+| GET | `/api/health` | Health, agent count, model status, setup state |
+| GET | `/api/model` | Model status, never the key |
+| GET | `/api/plans` | Plan definitions |
+| POST | `/api/setup` | Create the first admin, only when no account exists |
+| POST | `/api/register` | Register a user on the free plan |
+| POST | `/api/login` | Log in, sets the session cookie |
+| POST | `/api/logout` | Log out |
+| GET | `/api/auth/me` | Current user, plan, and setup state |
+| GET | `/api/account` | Own plan, usage, remaining quota, history, plans |
+| POST | `/api/upgrade-request` | Ask the admin for a plan upgrade |
+| GET | `/api/admin/overview` | Admin totals, revenue estimate, recent run metadata |
+| GET | `/api/admin/users` | Admin user list with usage |
+| POST | `/api/admin/users/{id}/plan` | Admin assigns a plan |
+| POST | `/api/admin/plans/{code}` | Admin edits a plan |
 | GET | `/api/agents` | The ten agent contracts |
 | GET | `/api/runs` | Recent runs |
 | POST | `/api/runs` | Start a goal run. Body: `{"goal": "...", "budget_tokens": 200000}` |
@@ -269,7 +393,13 @@ routing that skips maker agents, artifact view and download endpoints
 with non-empty output content, a regression test that runs a goal through
 the server with a relative data directory and asserts a real playable
 video artifact when ffmpeg is present, the full acceptance scenario, and
-the HTTP API and chat UI markers.
+the HTTP API and chat UI markers, a mock HTTP model server proving the
+agents use model output and the ledger records reported usage, fallback
+to labelled templates when the endpoint is down, Ollama model selection
+and env priority, no API key leakage in artifacts, ledger, or events,
+account setup, registration, login, role gating, password hashing, plan
+quota and feature gates with the Arabic upgrade message, admin plan
+assignment, and run ownership between users.
 
 ## Acceptance scenario
 
@@ -302,14 +432,20 @@ product and verifies, with checks printed as JSON:
 
 ## Honest limitations
 
-- This is a first complete vertical slice, not a hardened production
-  platform. Authentication is a single optional access token, not user
-  accounts with roles.
-- The mock provider is deterministic and does not write creative content.
-  Agent outputs are produced by code, templates, and tools. Connect a real
-  OpenAI compatible model for language generation.
-- Research works from provided sources and fixtures. A live web research
-  adapter with allowlisted fetching is on the roadmap, not in this version.
+- This is a working product build, not a hardened multi tenant platform.
+  Accounts are local to one SQLite database, with no email verification,
+  password reset, or two factor authentication yet.
+- No real payment processing. Plan prices are editable placeholders,
+  upgrades are requested in the product and activated by the admin, and
+  the admin revenue figure is an estimate from prices and active users.
+- Without a reachable model the app runs in labelled template mode.
+  Template output is structured and honest, and it is not model quality.
+- Research works from provided sources and fixtures, and abstains
+  without them. A live web research adapter with allowlisted fetching is
+  on the roadmap, not in this version.
+- The priority plan feature is a plan flag today. Runs are not queued by
+  priority yet. Artifact retention days are policy values, automatic
+  deletion is not implemented yet.
 - The Supervisor isolates workers in directories. Git worktree isolation
   and cross machine workers are roadmap items.
 - Video captions are burned into the export when the ffmpeg subtitles
@@ -319,12 +455,11 @@ product and verifies, with checks printed as JSON:
   removal and audio normalization are roadmap items.
 - Blender rendering needs Blender installed. Without it you get the scene
   script and manifest plus an honest unavailable report.
-- State lives in one SQLite database. That is right for a local first
-  version and wrong for multi user hosting.
 
 ## Roadmap
 
-1. User accounts, roles, and per user approval rights.
+1. Real payment processing with webhooks, plus email verification and
+   password reset.
 2. Live research adapter with allowlisted fetching, caching, and robots
    respect.
 3. Git worktree isolation for Supervisor workers and diff review in the UI.

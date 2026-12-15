@@ -18,8 +18,10 @@
 6. **Store** (`team/store.py`): SQLite for runs, tasks, artifacts,
    approvals, audit, ledger, events, and memory. Artifact files live on
    disk, versioned, with SHA-256 hashes and provenance.
-7. **Providers** (`team/providers.py`): deterministic mock provider and an
-   OpenAI compatible adapter configured by environment variables.
+7. **Providers** (`team/providers.py`): env configured OpenAI compatible
+   endpoint first, local Ollama auto detection second, labelled template
+   fallback last. Plans and quotas live in `team/plans.py`, accounts and
+   sessions in `team/auth.py` plus the store.
 
 ## Relations
 

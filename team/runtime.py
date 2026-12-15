@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from .models import ApprovalRequired, BudgetExceeded, PermissionError_, Task, TaskStatus, now
-from .providers import get_provider
+from .providers import ProviderError, get_provider
 
 # Environment keys that must never leak into sandbox subprocesses.
 SECRET_ENV_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH", "CREDENTIAL")
@@ -75,18 +75,76 @@ class RunContext:
             )
         return totals
 
+    @property
+    def model_status(self) -> dict:
+        status = getattr(self.provider, "status", None)
+        if callable(status):
+            return status()
+        return {"mode": "model" if getattr(self.provider, "is_real", False)
+                else "template",
+                "provider": getattr(self.provider, "name", "unknown"),
+                "model": getattr(self.provider, "model", "unknown"),
+                "source": getattr(self.provider, "source", "unknown"),
+                "detail": ""}
+
     def model_call(self, agent: str, prompt: str, system: str = "") -> dict:
         self.check_budget()
         result = self.provider.complete(prompt, system)
         total = result["input_tokens"] + result["output_tokens"]
         cost = total / 1000.0 * getattr(self.provider, "cost_per_1k_tokens", 0.0)
+        usage_kind = "estimate" if result.get("usage_estimated") else "reported"
         self.store.ledger_add(
             self.run_id, agent, "model", result["model"],
             result["input_tokens"], result["output_tokens"], cost,
-            prompt[:120],
+            f"usage={usage_kind} source={self.model_status['source']}",
         )
         self.check_budget()
         return result
+
+    def generate(self, agent: str, prompt: str, system: str = "",
+                 fallback: str = "") -> dict:
+        """Write language with the real model when one is connected.
+
+        Returns {text, mode, model, provider, usage_estimated, error}.
+        In template mode, or when a real model call fails, the caller's
+        deterministic fallback text is returned with mode "template" so
+        output is labelled honestly and never passed off as model work.
+        Budget violations still raise: the hard stop is not optional.
+        """
+        if not getattr(self.provider, "is_real", False):
+            # Record the template call in the ledger like any other, so
+            # token accounting stays complete and reconciles.
+            result = self.model_call(agent, prompt, system)
+            return {"text": fallback, "mode": "template",
+                    "model": result["model"], "provider": result["provider"],
+                    "usage_estimated": True, "error": ""}
+        try:
+            result = self.model_call(agent, prompt, system)
+        except BudgetExceeded:
+            raise
+        except Exception as e:  # noqa: BLE001, fall back honestly
+            reason = str(e) if isinstance(e, ProviderError) \
+                else f"{type(e).__name__}: {e}"
+            self.store.ledger_add(
+                self.run_id, agent, "model_error",
+                getattr(self.provider, "model", "unknown"), 0, 0, 0.0,
+                f"model call failed, template fallback used: {reason}"[:300])
+            self.log(agent, f"Model call failed, template fallback used: {reason}")
+            return {"text": fallback, "mode": "template",
+                    "model": getattr(self.provider, "model", "unknown"),
+                    "provider": getattr(self.provider, "name", "unknown"),
+                    "usage_estimated": True, "error": reason}
+        text = (result.get("text") or "").strip()
+        if not text:
+            self.log(agent, "Model returned empty text, template fallback used")
+            return {"text": fallback, "mode": "template",
+                    "model": result["model"], "provider": result["provider"],
+                    "usage_estimated": bool(result.get("usage_estimated")),
+                    "error": "model returned empty text"}
+        return {"text": text, "mode": "model",
+                "model": result["model"], "provider": result["provider"],
+                "usage_estimated": bool(result.get("usage_estimated")),
+                "error": ""}
 
     def tool_charge(self, agent: str, tool: str, detail: str = ""):
         self.store.ledger_add(self.run_id, agent, "tool", tool, 0, 0, 0.0, detail)

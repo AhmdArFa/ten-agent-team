@@ -12,10 +12,12 @@ Stop with Ctrl+C. State survives in the data directory.
 ## Configuration checks
 
 - Health: `curl http://127.0.0.1:8765/api/health`
-- Agents: `curl http://127.0.0.1:8765/api/agents`
-- Model provider: set TEAM_MODEL_BASE_URL and TEAM_MODEL_NAME for a real
-  model. Without them the deterministic mock provider is used and the
-  ledger cost stays zero.
+- Model status: `curl http://127.0.0.1:8765/api/model`
+- First visit creates the admin account on the setup screen. Users then
+  register on the free plan, and the admin assigns plans at `/admin`.
+- Model provider: local Ollama is auto detected. Or set
+  TEAM_MODEL_BASE_URL and TEAM_MODEL_NAME for any OpenAI compatible
+  endpoint. Without a reachable model, labelled template mode is used.
 
 ## Budgets and approvals
 
