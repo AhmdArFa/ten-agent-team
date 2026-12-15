@@ -132,6 +132,14 @@ const STRINGS = {
     securityBlock: "اتحظر: نتائج أمان خطيرة في المخرجات.",
     qualityLine: (score, max) => `الجودة ${score} من ${max}`,
     upgradeSent: "وصل طلب الترقية للإدارة.",
+    pipeline: "خط الإنتاج", pipelineNone: "هدف حر",
+    referenceUrl: "رابط صفحة مرجعية، بيانات عامة بس",
+    referencePath: "مسار فيديو مرجعي جوه مساحة البيانات",
+    voicePath: "مسار ملف صوت جوه مساحة البيانات",
+    cardReference: "تحليل المرجع", cardSkills: "مهارات المحتوى",
+    cardLint: "فحص الكابشن", pipelineLine: (name) => `خط الإنتاج: ${name}`,
+    referenceNeedsFile: "محتاجين ملف الفيديو نفسه لتحليل اللقطات.",
+    reframes: "نسخ الأبعاد", motionTemplates: "قوالب الحركة",
   },
   en: {
     title: "Ten Agent Team",
@@ -236,6 +244,14 @@ const STRINGS = {
     securityBlock: "Blocked: critical security findings in generated output.",
     qualityLine: (score, max) => `Quality ${score} of ${max}`,
     upgradeSent: "Upgrade request sent to the admin.",
+    pipeline: "Production pipeline", pipelineNone: "Free goal",
+    referenceUrl: "Reference page URL, metadata only",
+    referencePath: "Reference video path in data workspace",
+    voicePath: "Voice file path in data workspace",
+    cardReference: "Reference analysis", cardSkills: "Content skills",
+    cardLint: "Caption lint", pipelineLine: (name) => `Pipeline: ${name}`,
+    referenceNeedsFile: "We need the video file itself for shot analysis.",
+    reframes: "Aspect versions", motionTemplates: "Motion templates",
   },
 };
 
@@ -362,6 +378,11 @@ async function renderResultCards(data) {
     summary += `<p class="muted">${esc(runModel.mode === "model"
       ? s.modelRunLine(runModel.model) : s.templateRunLine)}</p>`;
   }
+  const runPipeline = data.run && data.run.summary && data.run.summary.pipeline;
+  if (runPipeline) {
+    summary += `<p class="muted">${esc(s.pipelineLine(
+      lang === "ar" ? runPipeline.label_ar : runPipeline.label_en))}</p>`;
+  }
   if (output.folder) {
     summary += `<p class="muted">${esc(s.outputFolder)}: ` +
       `<span dir="ltr">${esc(output.folder)}</span></p>`;
@@ -372,9 +393,27 @@ async function renderResultCards(data) {
   const video = artifacts.find((a) => a.name.endsWith(".mp4"));
   const videoJob = byName("video_job.json");
   if (video) {
-    cards.push(resultCard(s.cardVideo,
-      `<video class="preview-video" controls src="${esc(video.view_url)}"></video>` +
-      fileLinks(video)));
+    let videoBody = `<video class="preview-video" controls src="${esc(video.view_url)}"></video>` +
+      fileLinks(video);
+    const square = byName("teaser_square.mp4");
+    const wide = byName("teaser_wide.mp4");
+    const wordCaps = byName("captions_word_by_word.srt");
+    if (square || wide || wordCaps) {
+      videoBody += `<p><strong>${esc(s.reframes)}:</strong> 9:16` +
+        (square ? `, 1:1 ${fileLinks(square)}` : "") +
+        (wide ? `, 16:9 ${fileLinks(wide)}` : "") + `</p>`;
+      if (wordCaps) videoBody += fileLinks(wordCaps);
+    }
+    if (videoJob) {
+      try {
+        const job = JSON.parse(await artifactText(videoJob));
+        if ((job.motion_templates || []).length) {
+          videoBody += `<p class="muted">${esc(s.motionTemplates)}: ` +
+            `${esc(job.motion_templates.join(", "))}</p>`;
+        }
+      } catch (e) { /* player above is enough */ }
+    }
+    cards.push(resultCard(s.cardVideo, videoBody));
   } else if (videoJob) {
     let reason = "";
     let stderr = "";
@@ -387,6 +426,30 @@ async function renderResultCards(data) {
       `<p>${esc(s.videoUnavailable)} ${esc(reason)}</p>` +
       (stderr ? `<pre class="box" dir="ltr">${esc(stderr)}</pre>` : "") +
       fileLinks(videoJob)));
+  }
+
+  const referenceArt = byName("reference_analysis.json");
+  if (referenceArt) {
+    try {
+      const ref = JSON.parse(await artifactText(referenceArt));
+      let body = `<p><strong>${esc(ref.status || "")}</strong></p>`;
+      if (ref.title) body += `<p>${esc(ref.title)}</p>`;
+      if (ref.reason) body += `<p>${esc(ref.reason)}</p>`;
+      if (ref.next_step) body += `<p class="muted">${esc(ref.next_step)}</p>`;
+      if ((ref.shot_list || []).length) {
+        body += `<ul class="list">${ref.shot_list.map((shot) =>
+          `<li><span>Shot ${esc(shot.shot)}: ${esc(shot.start_s)}s to ${esc(shot.end_s)}s</span><span>${esc(shot.thumbnail)}</span></li>`).join("")}</ul>`;
+      }
+      if (ref.pacing) {
+        body += `<p class="muted">${esc(ref.pacing.duration_s)}s, ` +
+          `${esc(ref.pacing.sampled_shots)} sampled shots, ` +
+          `${esc(ref.pacing.average_shot_s)}s average</p>`;
+      }
+      if (ref.caption_observations) {
+        body += `<p>${esc(ref.caption_observations)}</p>`;
+      }
+      cards.push(resultCard(s.cardReference, body + fileLinks(referenceArt)));
+    } catch (e) { /* files card still links it */ }
   }
 
   const landing = byName("landing/index.html");
@@ -549,6 +612,31 @@ async function renderResultCards(data) {
         `<ul class="list">${(content.calendar_7_days || []).map((d) =>
           `<li><span>Day ${esc(d.day)}: ${esc(d.post)}</span></li>`
         ).join("")}</ul>` + fileLinks(aiArt)));
+      const skills = pack.content_skills || {};
+      if (skills.script) {
+        cards.push(resultCard(s.cardSkills,
+          `<p><strong>${esc(skills.title || "")}</strong></p>` +
+          `<p>${esc(skills.hook || "")}</p>` +
+          `<ul class="list">${(skills.script || []).map((item) =>
+            `<li><span>${esc(item.beat)}: ${esc(item.line)}</span></li>`).join("")}</ul>` +
+          `<p><strong>SEO:</strong> ${esc((skills.seo || {}).title || "")}</p>` +
+          `<p class="muted">${esc((skills.chapters || []).map((c) => `${c.time} ${c.title}`).join(" | "))}</p>` +
+          `<p>${esc((skills.retention_plan || []).join(" "))}</p>` +
+          `<p class="muted">${esc((skills.audit || []).join(" "))}</p>` +
+          `<p>${esc(skills.comment_reply_draft || "")}</p>` +
+          fileLinks(aiArt)));
+      }
+      const lint = pack.caption_lint || {};
+      if (lint.platforms) {
+        cards.push(resultCard(s.cardLint,
+          `<p><strong>${esc(lint.verdict || "")}</strong></p>` +
+          Object.entries(lint.platforms).map(([platform, report]) =>
+            `<p><strong>${esc(platform)}:</strong> ${esc(report.verdict)} ` +
+            `(${esc(report.chars)} chars)</p>` +
+            `<ul class="list">${(report.findings || []).map((f) =>
+              `<li><span>${esc(f.rule)}: ${esc(f.status)}</span><span>${esc(f.evidence)}</span></li>`).join("")}</ul>`
+          ).join("") + fileLinks(aiArt)));
+      }
       const marketing = pack.marketing_intelligence || {};
       cards.push(resultCard(s.cardMarketing,
         `<p>${esc(marketing.positioning || "")}</p>` +
@@ -810,6 +898,10 @@ async function sendGoal() {
         goal, budget_tokens: Number($("budget").value),
         ai_features: $("ai-features").checked,
         localize_to: $("localize-to").value,
+        pipeline: $("pipeline").value,
+        reference_url: $("reference-url").value.trim(),
+        reference_path: $("reference-path").value.trim(),
+        voice_path: $("voice-path").value.trim(),
       }),
     });
     if (data.run_id) watch(data.run_id);
@@ -857,6 +949,25 @@ function setupVoice() {
   });
 }
 
+let pipelinesCache = [];
+async function loadPipelines() {
+  const select = $("pipeline");
+  if (!select) return;
+  if (!pipelinesCache.length) {
+    try { pipelinesCache = await api("/api/pipelines"); }
+    catch (e) { pipelinesCache = []; }
+  }
+  const current = select.value;
+  select.innerHTML = `<option value="" id="t-pipeline-none">${esc(STRINGS[lang].pipelineNone)}</option>` +
+    pipelinesCache.map((p) =>
+      `<option value="${esc(p.code)}">${esc(lang === "ar" ? p.label_ar : p.label_en)}</option>`).join("");
+  select.value = current;
+  select.onchange = () => {
+    const preset = pipelinesCache.find((p) => p.code === select.value);
+    if (preset) $("goal").value = lang === "ar" ? preset.goal_ar : preset.goal_en;
+  };
+}
+
 // ---------- language ----------
 
 function applyLang() {
@@ -888,6 +999,12 @@ function applyLang() {
   $("t-ai-features").textContent = s.aiFeatures;
   $("t-localize").textContent = s.localize;
   $("t-localize-none").textContent = s.localizeNone;
+  $("t-pipeline").textContent = s.pipeline;
+  $("t-pipeline-none").textContent = s.pipelineNone;
+  $("t-reference-url").textContent = s.referenceUrl;
+  $("t-reference-path").textContent = s.referencePath;
+  $("t-voice-path").textContent = s.voicePath;
+  loadPipelines();
   document.title = s.title;
   const welcome = document.querySelector(".bubble.welcome");
   if (welcome) welcome.textContent = s.welcome;

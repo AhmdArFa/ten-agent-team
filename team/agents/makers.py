@@ -10,6 +10,8 @@ from pathlib import Path
 from ..models import (AgentContract, ApprovalRequired, Task, goal_language,
                       language_name)
 from ..ai_features import build_ai_features, pack_markdown
+from ..content_studio import (MOTION_TEMPLATES, reference_analysis,
+                              word_caption_srt)
 from ..quality import (NO_PLACEHOLDER_RULE, blocking, check_tokens,
                        find_placeholders, sanitize_copy)
 from ..reel_features import COMPONENT_KIT, docs_grounding
@@ -179,7 +181,7 @@ Brief: {brief}
 class VideoEditor(BaseAgent):
     contract = AgentContract(
         name="video_editor", role_ar="المونتير", role_en="Video Editor",
-        skills=["probe", "trim", "resize", "captions", "export_presets"],
+        skills=["probe", "trim", "resize", "captions", "export_presets", "reference_analysis", "motion_templates", "reframing"],
         allowed_tools=["ffmpeg", "artifact_write", "sandbox_exec", "model"],
         permission_scope="media jobs in sandbox only",
         input_schema={"input_path": "str", "captions": "list"},
@@ -420,7 +422,8 @@ class VideoEditor(BaseAgent):
         return fallback, "template"
 
     def render_scene_video(self, workdir: Path, scenes: list,
-                           seconds_per_scene: float = 3.5) -> dict:
+                           seconds_per_scene: float = 3.5,
+                           motion_templates: list | None = None) -> dict:
         """Built in scene renderer: designed frames, zoom, captions.
 
         Each scene is a branded frame drawn with ffmpeg shapes, a slow
@@ -442,6 +445,15 @@ class VideoEditor(BaseAgent):
         while len(scenes) < 4:
             scenes.append(scenes[-1] if scenes else "Ten Agent Team")
         total = seconds_per_scene * len(scenes)
+        template_names = [t["name"] for t in MOTION_TEMPLATES]
+        chosen_templates = []
+        for i in range(len(scenes)):
+            requested = (motion_templates or [None] * len(scenes))[i] \
+                if i < len(motion_templates or []) else None
+            chosen_templates.append(
+                requested if requested in template_names else
+                ["hook_zoom", "product_reveal", "benefit_cards",
+                 "cta_pulse"][i % 4])
         out = workdir / "teaser_vertical.mp4"
         srt = workdir / "teaser_vertical.srt"
         lines = []
@@ -462,15 +474,21 @@ class VideoEditor(BaseAgent):
                        "-i", f"color=c={bg}:s=720x1280:r=24"]
             # Product visual: a centered rounded panel, a circle mark,
             # and a price bar, drawn with shapes. Slow zoom adds motion.
+            template = chosen_templates[i]
+            zoom_step = "0.0012" if template == "hook_zoom" else "0.0006"
+            zoom_max = "1.12" if template == "hook_zoom" else "1.06"
+            panel_x = "70" if template == "testimonial_slide" else "110"
+            bar_w = "420" if template in ("price_pop", "cta_pulse") else "300"
+            bar_x = "150" if template in ("price_pop", "cta_pulse") else "210"
             filters.append(
-                f"[{i}:v]drawbox=x=110:y=300:w=500:h=560:"
+                f"[{i}:v]drawbox=x={panel_x}:y=300:w=500:h=560:"
                 f"color={accent}@0.92:t=fill,"
-                f"drawbox=x=110:y=300:w=500:h=64:color=0x0a1628@0.35:t=fill,"
+                f"drawbox=x={panel_x}:y=300:w=500:h=64:color=0x0a1628@0.35:t=fill,"
                 f"drawbox=x=260:y=430:w=200:h=200:color=0xffffff@0.92:t=fill,"
                 f"drawbox=x=330:y=500:w=60:h=60:color={bg}:t=fill,"
-                f"drawbox=x=210:y=760:w=300:h=28:color=0xffffff@0.85:t=fill,"
+                f"drawbox=x={bar_x}:y=760:w={bar_w}:h=28:color=0xffffff@0.85:t=fill,"
                 f"drawbox=x=270:y=812:w=180:h=20:color=0xffffff@0.55:t=fill,"
-                f"zoompan=z='min(zoom+0.0006,1.06)':d={int(seconds_per_scene * 24)}"
+                f"zoompan=z='min(zoom+{zoom_step},{zoom_max})':d={int(seconds_per_scene * 24)}"
                 f":s=720x1280:fps=24,setsar=1[v{i}]")
         # Crossfade chain.
         chain = "[v0][v1]xfade=transition=fade:duration=0.5:" \
@@ -534,6 +552,8 @@ class VideoEditor(BaseAgent):
             "captions_mode": "burned" if captions_burned else "sidecar",
             "renderer": "built-in scene renderer (ffmpeg)",
             "scenes": scenes, "scene_count": len(scenes),
+            "motion_templates": chosen_templates,
+            "motion_template_kit": MOTION_TEMPLATES,
             "duration_target_s": total,
             "command": cmd, "job": job, "probe": probe,
         }
@@ -550,13 +570,93 @@ class VideoEditor(BaseAgent):
                 (job or {}).get("stderr") or "")[-1500:]
         return result
 
+    def reframe_outputs(self, workdir: Path, input_path: str) -> dict:
+        """Same scenes reframed 9:16, 1:1, and 16:9 with ffmpeg."""
+        outputs = {}
+        specs = {"9:16": (720, 1280, "teaser_vertical.mp4"),
+                 "1:1": (720, 720, "teaser_square.mp4"),
+                 "16:9": (1280, 720, "teaser_wide.mp4")}
+        for ratio, (width, height, name) in specs.items():
+            out = Path(workdir) / name
+            if ratio == "9:16" and Path(input_path).resolve() == out.resolve():
+                job = {"returncode": 0, "stderr": ""}
+            else:
+                vf = (f"scale={width}:{height}:"
+                      "force_original_aspect_ratio=increase,"
+                      f"crop={width}:{height},setsar=1")
+                job = run_sandboxed(
+                    ["ffmpeg", "-y", "-i", str(input_path), "-vf", vf,
+                     "-c:v", "libx264", "-c:a", "aac",
+                     "-pix_fmt", "yuv420p", str(out)],
+                    Path(workdir), timeout_s=180)
+            ok = job["returncode"] == 0 and out.exists()
+            outputs[ratio] = {
+                "available": ok, "file": name, "path": str(out),
+                "width": width, "height": height,
+                "probe": self.probe(out) if ok else {"available": False},
+                "reason": "" if ok else
+                "ffmpeg reframing failed; no output was faked.",
+            }
+        return outputs
+
+    def trim_voice_silence(self, workdir: Path,
+                           voice_path: str | None) -> dict:
+        if not voice_path:
+            return {"available": False, "status": "not_provided",
+                    "reason": "No user voice file was supplied."}
+        source = Path(voice_path).resolve()
+        if not source.exists():
+            return {"available": False, "status": "needs_file",
+                    "reason": "Voice file was not found in the workspace."}
+        out = Path(workdir) / "voice_trimmed.wav"
+        job = run_sandboxed(
+            ["ffmpeg", "-y", "-i", str(source), "-af",
+             "silenceremove=start_periods=1:start_threshold=-45dB:"
+             "stop_periods=-1:stop_threshold=-45dB:stop_duration=0.3",
+             str(out)], Path(workdir), timeout_s=120)
+        ok = job["returncode"] == 0 and out.exists()
+        return {"available": ok,
+                "status": "done" if ok else "failed",
+                "file": out.name, "path": str(out),
+                "reason": "" if ok else
+                "ffmpeg silence trimming failed; no output was faked."}
+
+    def run_reference(self, ctx, task: Task) -> dict:
+        self.use_tool("ffmpeg")
+        workdir = ctx.store.sandbox_path(ctx.run_id, "reference")
+        result = reference_analysis(task.inputs.get("reference") or {},
+                                    workdir)
+        self.use_tool("artifact_write")
+        art = ctx.artifact(self.contract.name, "reference_analysis.json",
+                           result,
+                           {"inputs": ["user supplied reference"],
+                            "tools": ["ffmpeg"],
+                            "method": "claude-video-pattern"})
+        for frame in result.get("frames") or []:
+            frame_path = Path(frame["path"])
+            if frame_path.exists():
+                ctx.artifact(self.contract.name,
+                             f"reference/{frame['file']}",
+                             frame_path.read_bytes(),
+                             {"inputs": ["reference_analysis.json"]})
+        return {"reference_analysis": result, "artifact": art["id"],
+                "acceptance_passed": bool(
+                    result.get("available")
+                    or result.get("status") in
+                    ("needs_file", "not_provided", "unavailable"))}
+
+
     def run(self, ctx, task: Task) -> dict:
+        if task.inputs.get("reference_analysis"):
+            return self.run_reference(ctx, task)
         self.use_tool("ffmpeg")
         workdir = ctx.store.sandbox_path(ctx.run_id, "video")
         input_path = task.inputs.get("input_path")
         if not input_path:
             scenes, captions_mode = self.write_scenes(ctx, task)
-            result = self.render_scene_video(workdir, scenes)
+            result = self.render_scene_video(
+                workdir, scenes,
+                motion_templates=task.inputs.get("motion_templates"))
             result["captions"] = scenes
             result["captions_written_by"] = captions_mode
             result["hyperframes_detected"] = shutil.which(
@@ -567,6 +667,16 @@ class VideoEditor(BaseAgent):
                 if result["hyperframes_detected"] else
                 "Hyperframes not installed; video rendered by the "
                 "built in scene renderer (ffmpeg).")
+            if result.get("available"):
+                result["reframes"] = self.reframe_outputs(
+                    workdir, result["output_path"])
+                word_srt = workdir / "captions_word_by_word.srt"
+                word_srt.write_text(word_caption_srt(scenes),
+                                    encoding="utf-8")
+                result["word_captions_path"] = str(word_srt)
+                result["word_captions_file"] = word_srt.name
+            result["voice_trim"] = self.trim_voice_silence(
+                workdir, task.inputs.get("voice_path"))
             ctx.tool_charge(self.contract.name, "ffmpeg", "scene render")
             self.use_tool("artifact_write")
             art = ctx.artifact(self.contract.name, "video_job.json", result,
@@ -580,6 +690,24 @@ class VideoEditor(BaseAgent):
                     Path(result["captions_path"]).read_text(
                         encoding="utf-8"),
                     {"inputs": ["video_job.json"]})
+                for ratio, item in (result.get("reframes") or {}).items():
+                    if item.get("available") and item["file"] != "teaser_vertical.mp4":
+                        ctx.artifact(
+                            self.contract.name, item["file"],
+                            Path(item["path"]).read_bytes(),
+                            {"inputs": ["video_job.json"],
+                             "aspect_ratio": ratio})
+                if result.get("word_captions_path"):
+                    ctx.artifact(
+                        self.contract.name, "captions_word_by_word.srt",
+                        Path(result["word_captions_path"]).read_text(
+                            encoding="utf-8"),
+                        {"inputs": ["video_job.json"]})
+                voice = result.get("voice_trim") or {}
+                if voice.get("available"):
+                    ctx.artifact(self.contract.name, voice["file"],
+                                 Path(voice["path"]).read_bytes(),
+                                 {"inputs": ["user voice file"]})
                 probe = result.get("probe") or {}
                 ok = (probe.get("width") == 720
                       and probe.get("height") == 1280

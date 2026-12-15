@@ -1556,6 +1556,148 @@ class ReelFeaturesTests(unittest.TestCase):
         self.assertTrue(names["security_check"]["available"])
 
 
+class ContentStudioTests(TeamTestCase):
+    def test_caption_lint_rules_and_verdicts(self):
+        from team.content_studio import lint_caption, lint_content_pack
+        good = lint_caption(
+            "Fresh Darna coffee delivered to your door. "
+            "Order now for EGP 349.",
+            "instagram",
+            ["#coffee", "#egypt", "#darna"])
+        self.assertIn(good["verdict"], ("pass", "review"))
+        self.assertTrue(all(f["evidence"] for f in good["findings"]))
+        bad = lint_caption("#coffee #egypt " + "x" * 300, "x")
+        self.assertEqual(bad["verdict"], "fail")
+        rules = {f["rule"]: f["status"] for f in bad["findings"]}
+        self.assertEqual(rules["length_limit"], "fail")
+        pack = lint_content_pack(
+            {"instagram": "Fresh coffee. Order now.",
+             "x": "Darna coffee. Order now."},
+            ["#coffee", "#egypt", "#darna"])
+        self.assertIn("instagram", pack["platforms"])
+        self.assertIn(pack["verdict"], ("pass", "review", "fail"))
+
+    def test_content_skills_artifacts_in_pack(self):
+        from team.ai_features import build_ai_features, pack_markdown
+        pack = build_ai_features(
+            None, "hands",
+            "Build a launch package for Darna specialty coffee",
+            [], None)
+        skills = pack["content_skills"]
+        for key in ("script", "hook", "title", "seo", "chapters",
+                    "retention_plan", "audit", "comment_reply_draft"):
+            self.assertIn(key, skills)
+            self.assertTrue(skills[key])
+        self.assertIn("caption_lint", pack)
+        md = pack_markdown(pack)
+        self.assertIn("Named content skills", md)
+        self.assertIn("Caption lint", md)
+
+    def test_motion_templates_reframing_and_word_captions(self):
+        from team.content_studio import MOTION_TEMPLATES, word_caption_srt
+        names = {t["name"] for t in MOTION_TEMPLATES}
+        self.assertTrue({"hook_zoom", "product_reveal",
+                         "benefit_cards", "price_pop",
+                         "testimonial_slide", "cta_pulse"} <= names)
+        srt = word_caption_srt(["Darna coffee wakes you"], 4.0)
+        self.assertIn("00:00:00,000 --> 00:00:01,000", srt)
+        self.assertIn("coffee", srt)
+        editor = self.agents["video_editor"]
+        if not editor.available():
+            self.skipTest("ffmpeg unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            scenes = ["Darna Specialty Coffee",
+                      "Premium Arabica roasted fresh",
+                      "250g delivered to your door",
+                      "Order now for EGP 349"]
+            result = editor.render_scene_video(Path(tmp), scenes)
+            self.assertTrue(result["available"], result.get("reason"))
+            self.assertEqual(len(result["motion_templates"]), 4)
+            reframes = editor.reframe_outputs(
+                Path(tmp), result["output_path"])
+            self.assertEqual(set(reframes), {"9:16", "1:1", "16:9"})
+            self.assertEqual(reframes["1:1"]["probe"]["width"], 720)
+            self.assertEqual(reframes["1:1"]["probe"]["height"], 720)
+            self.assertEqual(reframes["16:9"]["probe"]["width"], 1280)
+            self.assertEqual(reframes["16:9"]["probe"]["height"], 720)
+
+    def test_pipeline_presets_and_run_summary(self):
+        from team.content_studio import pipeline_preset, pipeline_presets
+        presets = pipeline_presets()
+        self.assertEqual(len(presets), 6)
+        self.assertEqual(
+            {p["code"] for p in presets},
+            {"product_launch", "educational_reel", "product_ad",
+             "competitor_analysis", "landing_only", "video_only"})
+        for preset in presets:
+            self.assertTrue(preset["goal_en"])
+            self.assertTrue(preset["goal_ar"])
+            self.assertTrue(preset["agents"])
+            self.assertTrue(preset["quality_gates"])
+        self.assertIsNone(pipeline_preset("unknown"))
+        result = run_goal(
+            self.store,
+            pipeline_preset("video_only")["goal_en"],
+            constraints={"pipeline": "video_only",
+                         "ai_features": True})
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(result["pipeline"]["code"], "video_only")
+        names = {a["name"] for a in result["artifacts"]}
+        self.assertIn("ai_features.json", names)
+        self.assertNotIn("landing/index.html", names)
+        run = self.store.get_run(result["run_id"])
+        self.assertEqual(run["summary"]["pipeline"]["code"],
+                         "video_only")
+
+    def test_reference_analysis_local_video_and_url_metadata(self):
+        from team.content_studio import (analyze_reference_url,
+                                         analyze_reference_video)
+        editor = self.agents["video_editor"]
+        if not editor.available():
+            self.skipTest("ffmpeg unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = editor.make_test_clip(Path(tmp), seconds=3)
+            self.assertTrue(clip["available"], clip.get("reason"))
+            out = analyze_reference_video(
+                clip["path"], Path(tmp) / "frames")
+            self.assertTrue(out["available"])
+            self.assertTrue(out["frames"])
+            self.assertTrue(out["shot_list"])
+            self.assertIn("caption_observations", out)
+            missing = analyze_reference_video(
+                Path(tmp) / "missing.mp4", Path(tmp) / "frames2")
+            self.assertEqual(missing["status"], "needs_file")
+        meta = analyze_reference_url(
+            "https://example.com/video",
+            fetcher=lambda url, max_chars=4000: {
+                "title": "Public video page", "url": url,
+                "text": "Public description only"})
+        self.assertEqual(meta["status"], "metadata_only")
+        self.assertIn("No video was downloaded",
+                      meta["copyright_note"])
+
+    def test_no_platform_download_code_paths(self):
+        import inspect
+        from team import content_studio
+        source = inspect.getsource(content_studio)
+        for banned in ("yt-dlp", "youtube-dl", "instaloader",
+                       "gallery-dl", "download_video",
+                       "cookies.txt"):
+            self.assertNotIn(banned, source)
+        self.assertIn("No video was downloaded", source)
+
+    def test_integrations_show_content_studio_optionals(self):
+        from team.integrations import integrations_status
+        status = integrations_status(probe_mcp=False)
+        names = {e["name"]: e for e in status["integrations"]}
+        for name in ("content_studio", "apify_mcp", "youtube_mcp",
+                     "notebooklm", "stickman", "remotion"):
+            self.assertIn(name, names)
+        self.assertTrue(names["content_studio"]["available"])
+        self.assertFalse(names["apify_mcp"]["available"])
+        self.assertIn("No account scraping",
+                      names["apify_mcp"]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

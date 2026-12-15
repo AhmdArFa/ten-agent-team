@@ -504,6 +504,10 @@ class Reviewer(BaseAgent):
                     (pack.get("quality") or {}).get("score", 0) >= 70)
             checks["brand_and_content_present"] = bool(
                 pack.get("brand_kit") and pack.get("content_pack"))
+            lint = pack.get("caption_lint") or {}
+            if lint:
+                checks["caption_lint_not_fail"] = (
+                    lint.get("verdict") != "fail")
         # Concrete UI quality checks on the produced landing page:
         # contrast, heading hierarchy, alt text, control labels, RTL.
         # Blocking findings fail a named check and become annotations,
@@ -561,6 +565,19 @@ class Reviewer(BaseAgent):
                              task.inputs.get("reviewed_hash"))
         result["ui_findings"] = ui_findings
         result["security"] = security
+        pack = ((deps.get("ai_features") or {}).get("ai_features") or {})
+        result["caption_lint"] = pack.get("caption_lint") or {}
+        for platform, report in (
+                result["caption_lint"].get("platforms") or {}).items():
+            for finding in report.get("findings") or []:
+                if finding.get("status") == "fail":
+                    result["annotations"].append({
+                        "line": 0, "severity": "high",
+                        "message": f"Caption lint {platform} "
+                                   f"{finding.get('rule')}: "
+                                   f"{finding.get('evidence')}",
+                        "excerpt": "",
+                        "suggested_fix": finding.get("fix", "")})
         for finding in security["findings"]:
             if finding["severity"] in ("critical", "high"):
                 result["annotations"].append({

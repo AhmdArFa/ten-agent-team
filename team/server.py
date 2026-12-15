@@ -12,6 +12,7 @@ from urllib.parse import quote, urlparse
 from .agents import build_agents
 from .auth import (SESSION_DAYS, hash_password, new_session_token,
                    session_token_hash, verify_password)
+from .content_studio import pipeline_preset, pipeline_presets
 from .integrations import integrations_status
 from .plans import check_run_allowed
 from .providers import model_status
@@ -216,6 +217,9 @@ def make_handler(app: App):
                 return
             if path == "/api/plans":
                 self._json(200, store.list_plans())
+                return
+            if path == "/api/pipelines":
+                self._json(200, pipeline_presets())
                 return
             if path == "/api/auth/me":
                 user = self._current_user()
@@ -488,6 +492,35 @@ def make_handler(app: App):
                 localize_to = str(body.get("localize_to", "") or "")
                 if localize_to not in ("", "ar", "en"):
                     localize_to = ""
+                pipeline = pipeline_preset(body.get("pipeline"))
+                if body.get("pipeline") and not pipeline:
+                    self._json(400, {"error": "unknown pipeline",
+                                     "error_ar": "خط الإنتاج ده مش معروف."})
+                    return
+                reference = {}
+                reference_url = str(body.get("reference_url", "") or "").strip()
+                reference_path = str(body.get("reference_path", "") or "").strip()
+                voice_path = str(body.get("voice_path", "") or "").strip()
+                for label, value in (("reference_path", reference_path),
+                                     ("voice_path", voice_path)):
+                    if value:
+                        candidate = Path(value)
+                        if not candidate.is_absolute():
+                            candidate = store.root / candidate
+                        candidate = candidate.resolve()
+                        if store.root not in candidate.parents:
+                            self._json(400, {
+                                "error": f"{label} must be inside the data workspace",
+                                "error_ar": "الملف لازم يكون جوه مساحة بيانات المشروع."})
+                            return
+                        if label == "reference_path":
+                            reference_path = str(candidate)
+                        else:
+                            voice_path = str(candidate)
+                if reference_path:
+                    reference = {"path": reference_path}
+                elif reference_url:
+                    reference = {"url": reference_url}
                 if user["role"] != "admin":
                     usage = store.usage_this_period(user["id"])
                     gate = check_run_allowed(
@@ -528,7 +561,10 @@ def make_handler(app: App):
                     goal, budget,
                     user_id=None if user["id"] == "operator" else user["id"],
                     constraints={"ai_features": want_ai,
-                                 "localize_to": localize_to}))
+                                 "localize_to": localize_to,
+                                 "pipeline": pipeline["code"] if pipeline else "",
+                                 "reference": reference,
+                                 "voice_path": voice_path}))
             elif path == "/api/acceptance":
                 if user["role"] != "admin":
                     self._json(403, {"error": "admin only",

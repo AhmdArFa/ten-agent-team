@@ -73,6 +73,16 @@
     <div class="run-options row tight">
       <label class="check-label"><input id="ai-features" type="checkbox" checked>
         <span id="t-ai-features">AI features: brand, content, marketing</span></label>
+      <label class="check-label"><span id="t-pipeline">Production pipeline</span>
+        <select id="pipeline">
+          <option value="" id="t-pipeline-none">Free goal</option>
+        </select></label>
+      <label class="check-label"><span id="t-reference-url">Reference page URL, metadata only</span>
+        <input id="reference-url" type="url" placeholder="https://example.com/video-page"></label>
+      <label class="check-label"><span id="t-reference-path">Reference video path in data workspace</span>
+        <input id="reference-path" type="text" placeholder="reference.mp4"></label>
+      <label class="check-label"><span id="t-voice-path">Voice file path in data workspace</span>
+        <input id="voice-path" type="text" placeholder="voice.wav"></label>
       <label class="check-label"><span id="t-localize">Localize content</span>
         <select id="localize-to">
           <option value="" id="t-localize-none">No translation</option>

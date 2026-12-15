@@ -109,6 +109,53 @@ def integrations_status(probe_mcp: bool = True) -> dict:
         _tool_entry("blender", "Blender 3D render", "blender",
                     "Install Blender to render the generated 3D scene. "
                     "Without it the script and manifest are still produced."),
+        {"name": "content_studio", "label": "Content studio",
+         "available": True, "status": "available",
+         "detail": "Named pipelines and content skills, measurable "
+                   "caption lint, original motion templates, aspect "
+                   "reframing, word captions, and local reference "
+                   "video analysis are built in.",
+         "hint": "", "detected_only": False},
+        {"name": "apify_mcp", "label": "Apify MCP (optional)",
+         "available": False, "status": "unavailable",
+         "detail": "Optional user key integration. Not connected by "
+                   "default. No account scraping and no cookies.",
+         "hint": "Configure your own Apify MCP server through "
+                 "TEAM_MCP_SERVERS with your key and consent.",
+         "detected_only": True},
+        {"name": "youtube_mcp", "label": "YouTube MCP (optional)",
+         "available": False, "status": "unavailable",
+         "detail": "Optional user key integration. Not connected by "
+                   "default. Public metadata only unless the user "
+                   "configures their own access.",
+         "hint": "Configure your own YouTube MCP server through "
+                 "TEAM_MCP_SERVERS with your key and consent.",
+         "detected_only": True},
+        {"name": "notebooklm", "label": "NotebookLM (optional)",
+         "available": False, "status": "unavailable",
+         "detail": "Optional external research notebook. Not "
+                   "connected by default and no account access.",
+         "hint": "Use NotebookLM manually or configure an approved "
+                 "MCP bridge with your own account consent.",
+         "detected_only": True},
+        _tool_entry(
+            "stickman", "Stickman renderer (detected only)",
+            os.environ.get("TEAM_STICKMAN_CMD", "stickman"),
+            "Optional external renderer. Built in scene renderer "
+            "stays the default.",
+            detected_only=True,
+            detected_detail="Stickman command found. It is reported "
+                            "only; rendering stays on the built in "
+                            "scene renderer."),
+        _tool_entry(
+            "remotion", "Remotion renderer (detected only)",
+            os.environ.get("TEAM_REMOTION_CMD", "remotion"),
+            "Optional external renderer. Built in scene renderer "
+            "stays the default.",
+            detected_only=True,
+            detected_detail="Remotion command found. It is reported "
+                            "only; rendering stays on the built in "
+                            "scene renderer."),
         _tool_entry(
             "hyperframes", "Hyperframes video (detected only)",
             hyperframes_cmd,

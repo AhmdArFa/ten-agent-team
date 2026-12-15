@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 
+from .content_studio import content_skills_template, lint_content_pack
 from .quality import NO_PLACEHOLDER_RULE, find_placeholders, sanitize_copy
 
 # AI features layer: brand kit, content pack, marketing intelligence,
@@ -280,6 +281,9 @@ def _template_pack(goal: str, sources: list, tokens: dict | None,
         "next_actions": next_actions,
         "risks": risks,
     }
+    pack["content_skills"] = content_skills_template(
+        goal, product, tagline, hooks, marketing)
+    pack["caption_lint"] = lint_content_pack(captions, hashtags)
     if localize_to in ("ar", "en"):
         pack["localized_content_pack"] = _localized(pack, localize_to)
     return pack
@@ -341,7 +345,12 @@ def build_ai_features(ctx, agent_name: str, goal: str, sources: list,
             '"instagram": "caption", "facebook": "caption", '
             '"linkedin": "caption", "x": "short post", '
             '"headlines": ["three headline variants"], '
-            '"recommended": "which headline and why"}. '
+            '"recommended": "which headline and why", '
+            '"skill_script": ["five short script beats"], '
+            '"skill_hook": "one hook", "skill_title": "video title", '
+            '"skill_retention": ["three retention notes"], '
+            '"skill_audit": ["three audit notes"], '
+            '"skill_comment_reply": "one comment reply draft"}. '
             "Specific to this product and price if stated. "
             + NO_PLACEHOLDER_RULE,
             system="You are the brand and content writer of a ten "
@@ -376,9 +385,38 @@ def build_ai_features(ctx, agent_name: str, goal: str, sources: list,
                     pack["variants"]["headlines"] = headlines
                 if clean.get("recommended"):
                     pack["variants"]["recommended"] = clean["recommended"]
+                skills = pack["content_skills"]
+                for key, field in (("skill_hook", "hook"),
+                                   ("skill_title", "title"),
+                                   ("skill_comment_reply",
+                                    "comment_reply_draft")):
+                    value = sanitize_copy(str(data.get(key) or ""))
+                    if value and not find_placeholders(value):
+                        skills[field] = value[:400]
+                script = [sanitize_copy(str(item)) for item in
+                          (data.get("skill_script") or [])
+                          if sanitize_copy(str(item))
+                          and not find_placeholders(str(item))][:5]
+                if script:
+                    beats = ["hook", "problem", "solution", "proof", "cta"]
+                    skills["script"] = [
+                        {"beat": beats[i] if i < len(beats) else "beat",
+                         "line": line[:240]}
+                        for i, line in enumerate(script)]
+                for key, field in (("skill_retention", "retention_plan"),
+                                   ("skill_audit", "audit")):
+                    values = [sanitize_copy(str(item)) for item in
+                              (data.get(key) or [])
+                              if sanitize_copy(str(item))
+                              and not find_placeholders(str(item))][:5]
+                    if values:
+                        skills[field] = values
                 if localize_to in ("ar", "en"):
                     pack["localized_content_pack"] = _localized(
                         pack, localize_to)
+    pack["caption_lint"] = lint_content_pack(
+        pack["content_pack"]["captions"],
+        pack["content_pack"]["hashtags"])
     pack["mode"] = mode
     pack["model"] = model_name
     pack["quality"] = quality_score(quality_checks or {})
@@ -414,6 +452,38 @@ def pack_markdown(pack: dict) -> str:
     lines.append("### 7 day calendar")
     for item in content["calendar_7_days"]:
         lines.append(f"- Day {item['day']}: {item['post']}")
+    skills = pack.get("content_skills") or {}
+    if skills:
+        lines += ["", "### Named content skills",
+                  f"- Hook: {skills.get('hook', '')}",
+                  f"- Title: {skills.get('title', '')}",
+                  "- Script:"]
+        lines += [f"  - {item.get('beat')}: {item.get('line')}"
+                  for item in skills.get("script") or []]
+        seo = skills.get("seo") or {}
+        lines += [f"- SEO title: {seo.get('title', '')}",
+                  f"- SEO meta: {seo.get('meta', '')}",
+                  "- Chapters:"]
+        lines += [f"  - {item.get('time')} {item.get('title')}"
+                  for item in skills.get("chapters") or []]
+        lines.append("- Retention plan:")
+        lines += [f"  - {item}" for item in
+                  skills.get("retention_plan") or []]
+        lines.append("- Audit:")
+        lines += [f"  - {item}" for item in skills.get("audit") or []]
+        lines.append("- Comment reply draft: "
+                     f"{skills.get('comment_reply_draft', '')}")
+    lint = pack.get("caption_lint") or {}
+    if lint:
+        lines += ["", "### Caption lint",
+                  f"- Overall verdict: {lint.get('verdict', '')}"]
+        for platform, report in (lint.get("platforms") or {}).items():
+            lines.append(f"- {platform}: {report.get('verdict')} "
+                         f"({report.get('chars')} chars)")
+            for finding in report.get("findings") or []:
+                lines.append(f"  - {finding.get('rule')}: "
+                             f"{finding.get('status')}, "
+                             f"{finding.get('evidence')}")
     lines += [
         "",
         "## Marketing intelligence",

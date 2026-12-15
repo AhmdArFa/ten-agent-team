@@ -213,6 +213,7 @@ team/
   websearch.py       Built in public web research, no keys or accounts
   mcp_server.py      Bundled read only MCP server, default when unconfigured
   ai_features.py     Brand kit, content pack, marketing, variants, quality
+  content_studio.py  Pipelines, content skills, caption lint, reference analysis
   elephant_goldfish.py  Design brief, blind review gate, fix round
   quality.py         Design token and landing page UI quality checks
   integrations.py    Admin integration status with honest setup hints
@@ -422,6 +423,45 @@ Actually used now:
   approval. No external site is ever scanned, probed, or exploited;
   scanning any external site would require explicit owner approval
   and is out of scope.
+- **Content studio** (patterns from the Ikhtiar Dhaki content team
+  reel, original implementation). Six named production pipelines in
+  the chat UI and API: Product launch, Educational reel, Product ad,
+  Competitor analysis, Landing only, and Video only. Each preset sets
+  the goal template in English and Arabic, agents, outputs, and
+  quality gates, and the chosen pipeline is shown in the run summary.
+  The content pack gains named invocable skills: script, hook, title,
+  SEO, chapters, retention plan, audit, and comment reply draft, model
+  written when connected and labelled template fallback otherwise.
+  The Reviewer lints captions with measurable rules: hook in the
+  first line, platform length limits, call to action before the fold,
+  hashtag count and placement, emoji density, and one clear ask, with
+  pass, review, or fail verdicts and evidence in the content card.
+  The built in scene renderer gains an original motion template kit:
+  hook zoom, product reveal, benefit cards, price pop, testimonial
+  slide, and CTA pulse. The same scenes are reframed to 9:16, 1:1,
+  and 16:9 with ffmpeg, word by word caption timing is written to
+  captions_word_by_word.srt, and silence trimming runs on a user
+  supplied voice file when one is provided. Reference analysis
+  follows the claude-video pattern with strict copyright limits: a
+  user supplied local video file in the data workspace is analyzed
+  with ffmpeg frame extraction into a shot list, thumbnail manifest,
+  pacing, and caption observations. A URL gets public metadata only.
+  No platform video is downloaded, no account is scraped, and no
+  reference asset or motion card is copied. Apify MCP, YouTube MCP,
+  and NotebookLM are documented in admin integrations as optional
+  user key integrations, not connected by default. Stickman and
+  Remotion are optional external renderers detected only if
+  installed; the built in scene renderer remains the default.
+  Reel coverage mapping: claude-video adopted as local reference
+  analysis, Instagram and YouTube skills adopted as named content
+  skills plus caption lint, Shotcraft, OpenMotion, Herk, and FFmpeg
+  patterns adopted as original motion templates, reframing, word
+  captions, and silence trimming, OpenMontage adopted as named
+  pipelines, Apify MCP, YouTube MCP, NotebookLM, Stickman, and
+  Remotion optional, account scraping and platform downloading
+  rejected for terms and copyright reasons, Claude Shorts not
+  adopted because the reel showed no verifiable behavior to copy
+  as a pattern.
 - **Agent Skills** from the reel is already present as the staged
   agent pipeline itself: specification, design brief, blind review,
   build, test, and review stages with specialist agents and gates,
@@ -558,6 +598,7 @@ Base URL: `http://127.0.0.1:8765`
 | GET | `/api/health` | Health, agent count, model status, setup state |
 | GET | `/api/model` | Model status, never the key |
 | GET | `/api/plans` | Plan definitions |
+| GET | `/api/pipelines` | Named production pipeline presets |
 | POST | `/api/setup` | Create the first admin, only when no account exists |
 | POST | `/api/register` | Register a user on the free plan |
 | POST | `/api/login` | Log in, sets the session cookie |
@@ -572,7 +613,7 @@ Base URL: `http://127.0.0.1:8765`
 | POST | `/api/admin/plans/{code}` | Admin edits a plan |
 | GET | `/api/agents` | The ten agent contracts |
 | GET | `/api/runs` | Recent runs |
-| POST | `/api/runs` | Start a goal run. Body: `{"goal": "...", "budget_tokens": 200000}` |
+| POST | `/api/runs` | Start a goal run. Body: `{"goal": "...", "budget_tokens": 200000, "pipeline": "product_launch", "reference_url": "", "reference_path": "", "voice_path": ""}`. Reference and voice paths must stay inside the data workspace |
 | POST | `/api/acceptance` | Start the full acceptance scenario |
 | GET | `/api/runs/{id}` | Run detail: tasks, artifacts, approvals, ledger, events, audit |
 | GET | `/api/runs/{id}/events` | Server sent events stream for live updates |

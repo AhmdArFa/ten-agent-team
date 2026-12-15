@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from .agents import build_agents
+from .content_studio import pipeline_preset
 from .models import Task, payload_hash
 from .providers import TemplateProvider
 from .runtime import Orchestrator, RunContext
@@ -93,8 +94,29 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
     when the goal asks for their work, in Arabic or English.
     """
     constraints = constraints or {}
+    pipeline = pipeline_preset(constraints.get("pipeline"))
     routing = route_goal(goal)
+    if pipeline:
+        routed_agents = list(pipeline["agents"])
+        for agent in routing["agents"]:
+            if agent not in routed_agents:
+                routed_agents.append(agent)
+        routing = {**routing, "agents": routed_agents,
+                   "pipeline": pipeline}
+    if constraints.get("reference") and "video_editor" not in routing["agents"]:
+        routing["agents"].append("video_editor")
     routed = set(routing["agents"])
+    if pipeline and pipeline["code"] == "landing_only":
+        routed.discard("video_editor")
+        routed.discard("artist_3d")
+    if pipeline and pipeline["code"] == "video_only":
+        routed.discard("artist_3d")
+        # Hands still runs the AI content task, but no landing build.
+        constraints = {**constraints, "skip_landing_build": True}
+    if pipeline and pipeline["code"] == "competitor_analysis":
+        routed.discard("video_editor")
+        routed.discard("artist_3d")
+        constraints = {**constraints, "skip_landing_build": True}
     run_id = store.create_run(goal, budget_tokens, user_id=user_id)
     ctx = RunContext(store, run_id, budget_tokens, provider=provider)
     if ctx_holder is not None:
@@ -102,6 +124,9 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
     agents = build_agents()
     store.event(run_id, "routing",
                 "Agents routed: " + ", ".join(routing["agents"]))
+    if pipeline:
+        store.event(run_id, "pipeline",
+                    f"Pipeline preset: {pipeline['label_en']}")
     model = ctx.model_status
     store.event(run_id, "model",
                 f"Model mode: {model['mode']} ({model['detail']})")
@@ -117,6 +142,15 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
         Task(id="design", title="Design system and tokens", agent="designer",
              deps=["plan"], inputs={"brief": goal}),
     ]
+    if constraints.get("reference"):
+        tasks.append(Task(
+            id="reference", title="Reference video analysis",
+            agent="video_editor", deps=["plan"],
+            inputs={"reference_analysis": True,
+                    "reference": constraints["reference"]}))
+        for task in tasks:
+            if task.id == "research":
+                task.deps.append("reference")
     # Elephant-Goldfish design gate: full-context brief, blind review
     # from the document alone, fix round, blind recheck. Maker tasks
     # depend on the recheck, so a block decision stops the build.
@@ -139,7 +173,7 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
         inputs={"blind_review": True, "blind_round": 2,
                 "blind_gate": True}))
     maker_ids = []
-    if "hands" in routed:
+    if "hands" in routed and not constraints.get("skip_landing_build"):
         hands_inputs = {"title": constraints.get("title", goal),
                         "brief": goal, "goal": goal,
                         "live_docs": constraints.get("live_docs", True)}
@@ -153,9 +187,15 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
         video_inputs = {"goal": goal}
         if constraints.get("captions"):
             video_inputs["captions"] = constraints["captions"]
+        if constraints.get("voice_path"):
+            video_inputs["voice_path"] = constraints["voice_path"]
+        if constraints.get("motion_templates"):
+            video_inputs["motion_templates"] = constraints["motion_templates"]
         tasks.append(Task(
             id="video", title="Vertical video export with captions",
-            agent="video_editor", deps=["plan", "blind_recheck"],
+            agent="video_editor",
+            deps=["plan", "blind_recheck"] + (
+                ["reference"] if constraints.get("reference") else []),
             inputs=video_inputs))
         maker_ids.append("video")
     if "artist_3d" in routed:
@@ -199,12 +239,13 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
     if ctx.cancel_event.is_set():
         status = "cancelled"
     result = {"run_id": run_id, "status": status, "summary": summary,
-              "routing": routing, "model": model,
+              "routing": routing, "pipeline": pipeline, "model": model,
               "ledger": store.ledger_totals(run_id),
               "artifacts": store.list_artifacts(run_id)}
     store.finish_run(run_id, status,
                      {"done": summary["done"], "total": summary["total"],
-                      "agents": routing["agents"], "model": model})
+                      "agents": routing["agents"], "model": model,
+                      "pipeline": pipeline})
     return result
 
 
@@ -414,6 +455,23 @@ def run_acceptance(store, budget_tokens: int = 200000, provider=None,
     ctx.artifact("supervisor", "package_manifest.json", manifest,
                  {"inputs": ["all artifacts"]})
 
+    from .content_studio import (analyze_reference_video,
+                                 lint_caption, pipeline_presets,
+                                 word_caption_srt)
+    from .ai_features import build_ai_features as _build_pack
+    _pack = _build_pack(ctx, "hands", goal, sources,
+                        design_out.get("tokens"))
+    _lint_bad = lint_caption("#coffee #egypt buy now " + "x" * 300, "x")
+    _reference = {"available": False, "status": "unavailable"}
+    _video_path = (video_out.get("job") or {}).get("output_path")
+    if _video_path:
+        _reference = analyze_reference_video(
+            _video_path,
+            ctx.store.sandbox_path(run_id, "reference-acceptance"))
+        ctx.artifact("video_editor", "reference_analysis.json",
+                     _reference,
+                     {"inputs": ["generated local video"],
+                      "method": "claude-video-pattern"})
     checks = {
         "pm_questions_asked": len(pm_out["questions"]) > 0,
         "research_cited": bool(research_out["brief_artifact"]),
@@ -457,6 +515,26 @@ def run_acceptance(store, budget_tokens: int = 200000, provider=None,
             and hands_out["scaffold"].get("components_used")),
         "security_check_passes": bool(
             (review_out.get("security") or {}).get("decision") == "pass"),
+        "caption_lint_measurable": bool(
+            (_pack.get("caption_lint") or {}).get("platforms")
+            and _lint_bad["verdict"] == "fail"),
+        "content_skills_named": bool(
+            (_pack.get("content_skills") or {}).get("script")
+            and (_pack.get("content_skills") or {}).get("seo")
+            and (_pack.get("content_skills") or {}).get(
+                "comment_reply_draft")),
+        "motion_templates_and_reframes": bool(
+            (video_out.get("job") or {}).get("motion_templates")
+            and ((video_out.get("job") or {}).get("reframes") or {})
+            .get("1:1", {}).get("available")
+            and ((video_out.get("job") or {}).get("reframes") or {})
+            .get("16:9", {}).get("available")),
+        "word_captions_timed": bool(
+            "-->" in word_caption_srt(["Darna coffee"], 2.0)),
+        "pipeline_presets_present": len(pipeline_presets()) == 6,
+        "reference_analysis_local": bool(
+            _reference.get("available")
+            or _reference.get("status") == "unavailable"),
     }
     passed = all(checks.values())
     status = "done" if passed else "failed"
