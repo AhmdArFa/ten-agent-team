@@ -52,6 +52,7 @@ const STRINGS = {
       `شغالين دلوقتي، خلصنا ${done} من ${total}. ${stages}`,
     pausedMsg: "الشغل واقف مؤقتا. تقدر تكمله من التفاصيل التقنية تحت.",
     doneMsg: "خلصنا. دي النتيجة:",
+    needsChangesMsg: "خلص الشغل بس محتاج تعديلات. المراجع حجب الاعتماد، ودي الأسباب والنتيجة:",
     failedMsg: "الشغل وقع في النص. دي التفاصيل واللي طلع لحد دلوقتي:",
     cancelledMsg: "التشغيل اتلغى.",
     summaryLine: (done, total) => `خلص ${done} من ${total} مهمة.`,
@@ -140,6 +141,9 @@ const STRINGS = {
     cardLint: "فحص الكابشن", pipelineLine: (name) => `خط الإنتاج: ${name}`,
     referenceNeedsFile: "محتاجين ملف الفيديو نفسه لتحليل اللقطات.",
     reframes: "نسخ الأبعاد", motionTemplates: "قوالب الحركة",
+    docsNotApplicable: "غير منطبق على الهدف ده: مفيش مكتبة كود مذكورة، فمفيش وثائق مكتبات هتتقدم كدليل على المنتج.",
+    marketContextOnly: "سياق سوق بس: المصادر دي عن السوق والمنافسين، مش دليل على المنتج نفسه.",
+    qualityGateReason: "سبب حجب الجودة",
   },
   en: {
     title: "Ten Agent Team",
@@ -161,6 +165,7 @@ const STRINGS = {
       `Working now, ${done} of ${total} done. ${stages}`,
     pausedMsg: "Work is paused. You can resume it from the technical details below.",
     doneMsg: "Done. Here is the result:",
+    needsChangesMsg: "Finished, but needs changes. The reviewer blocked approval. Here are the reasons and the result:",
     failedMsg: "Something failed along the way. Here is what we have so far:",
     cancelledMsg: "The run was cancelled.",
     summaryLine: (done, total) => `${done} of ${total} tasks done.`,
@@ -252,6 +257,9 @@ const STRINGS = {
     cardLint: "Caption lint", pipelineLine: (name) => `Pipeline: ${name}`,
     referenceNeedsFile: "We need the video file itself for shot analysis.",
     reframes: "Aspect versions", motionTemplates: "Motion templates",
+    docsNotApplicable: "Not applicable for this goal: no code library was named, so no library docs are presented as product evidence.",
+    marketContextOnly: "Market context only: these sources describe the market and competitors, not proof about this product.",
+    qualityGateReason: "Quality gate reason",
   },
 };
 
@@ -387,7 +395,21 @@ async function renderResultCards(data) {
     summary += `<p class="muted">${esc(s.outputFolder)}: ` +
       `<span dir="ltr">${esc(output.folder)}</span></p>`;
   }
-  cards.push(resultCard(s.doneMsg.replace(/:$/, ""), summary));
+  const gate = data.run && data.run.summary && data.run.summary.quality_gate;
+  if (gate && gate.decision === "request_changes") {
+    summary += `<p><strong>${esc(s.qualityGateReason)}:</strong> ` +
+      `${esc(gate.reason || "")}</p>`;
+    if ((gate.failing_checks || []).length) {
+      summary += `<p class="muted">${esc(gate.failing_checks.join(", "))}</p>`;
+    }
+  }
+  const runStatus = data.run && data.run.status;
+  const summaryTitle = runStatus === "needs_changes"
+    ? s.needsChangesMsg.replace(/:$/, "")
+    : runStatus === "failed" ? s.failedMsg.replace(/:$/, "")
+    : runStatus === "cancelled" ? s.cancelledMsg
+    : s.doneMsg.replace(/:$/, "");
+  cards.push(resultCard(summaryTitle, summary));
 
   // Video card: player, or the honest reason there is none.
   const video = artifacts.find((a) => a.name.endsWith(".mp4"));
@@ -486,13 +508,17 @@ async function renderResultCards(data) {
         const parsed = JSON.parse(await artifactText(sourcesArt));
         sources = (parsed.sources || []).filter((src) =>
           /^https?:\/\//.test(src.url || ""));
+        if (parsed.evidence_scope === "market_context_only") {
+          body += `<p><strong>${esc(s.marketContextOnly)}</strong></p>`;
+        }
       } catch (e) { /* excerpt above is enough */ }
     }
     if (sources.length) {
       body += `<p><strong>${esc(s.sourcesTitle)}</strong></p><ul class="list">` +
         sources.map((src) =>
           `<li><a href="${esc(src.url)}" target="_blank" rel="noopener noreferrer">${esc(src.title || src.url)}</a>` +
-          (src.date ? ` <small>${esc(src.date)}</small>` : "") + `</li>`).join("") +
+          (src.source_type ? ` <small>[${esc(src.source_type)}${src.relevance_score !== undefined ? ", " + esc(src.relevance_score) : ""}]</small>` : "") +
+          ((src.date_display || src.date) ? ` <small>${esc(src.date_display || src.date)}</small>` : "") + `</li>`).join("") +
         `</ul>`;
     } else {
       body += `<p class="muted">${esc(s.noSources)}</p>`;
@@ -653,7 +679,10 @@ async function renderResultCards(data) {
         `<p>${esc((variants.ctas || []).join(" | "))}</p>` +
         `<p class="muted">${esc(variants.recommended || "")}</p>` +
         fileLinks(aiArt)));
-      const quality = pack.quality || {};
+      const gateQuality = data.run && data.run.summary &&
+        data.run.summary.quality_gate &&
+        data.run.summary.quality_gate.final_quality;
+      const quality = gateQuality || pack.quality || {};
       cards.push(resultCard(s.cardQuality,
         `<p><strong>${esc(s.qualityLine(quality.score ?? 0,
           quality.max ?? 100))}</strong></p>` +
@@ -673,7 +702,11 @@ async function renderResultCards(data) {
   if (docsArt) {
     try {
       const docs = JSON.parse(await artifactText(docsArt));
-      let body = `<ul class="list">${(docs.sources || []).map((src) =>
+      let body = "";
+      if (docs.status === "not_applicable" || !(docs.sources || []).length) {
+        body += `<p>${esc(s.docsNotApplicable)}</p>`;
+      }
+      body += `<ul class="list">${(docs.sources || []).map((src) =>
         `<li><span><a href="${esc(src.url)}" target="_blank" rel="noopener noreferrer">${esc(src.title || src.label)}</a></span><span>${esc(src.library)}</span></li>`).join("")}</ul>`;
       if ((docs.deprecated_warnings || []).length) {
         body += `<p><strong>${esc(s.docsWarnings)}:</strong></p><ul class="list">${docs.deprecated_warnings.map((w) =>
@@ -832,14 +865,15 @@ async function refreshRun() {
       else progressBubble.textContent = text;
       progressBubble.classList.toggle("working", status === "running");
       $("status").textContent = text;
-    } else if (["done", "failed", "cancelled"].includes(status)) {
+    } else if (["done", "failed", "cancelled", "needs_changes"].includes(status)) {
       if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
       const finalText = status === "done" ? s.doneMsg
+        : status === "needs_changes" ? s.needsChangesMsg
         : status === "failed" ? s.failedMsg : s.cancelledMsg;
       if (progressBubble) {
         progressBubble.textContent = finalText;
         progressBubble.classList.remove("working");
-        if (status === "failed") progressBubble.classList.add("error");
+        if (status === "failed" || status === "needs_changes") progressBubble.classList.add("error");
         progressBubble = null;
       } else {
         addBubble("team", finalText);
@@ -1194,7 +1228,12 @@ async function loadAdmin() {
     $("admin-stats").innerHTML = stats.map(([label, value]) =>
       `<div class="stat-card"><strong>${esc(value)}</strong>` +
       `<span>${esc(label)}</span></div>`).join("") +
-      `<p class="muted">${esc(overview.model.detail || "")}</p>`;
+      `<p class="muted">${esc(overview.model.detail || "")}</p>` +
+      `<p class="muted">${esc(overview.paid_users_definition || "")} ` +
+      `${esc(overview.revenue_estimate_note || "")}</p>` +
+      `<p class="muted">${esc(overview.usage_source || "")} ` +
+      `System runs: ${esc(overview.system_runs_this_month ?? 0)}, ` +
+      `system tokens: ${esc(overview.system_tokens_this_month ?? 0)}.</p>`;
     $("admin-users").innerHTML = users.map((u) => `
       <div class="admin-row">
         <span><strong>${esc(u.name)}</strong>

@@ -26,6 +26,100 @@ BLOCKED_DOMAINS = ("linkedin.com",)
 _FORBIDDEN_ARG_MARKERS = ("cookie", "linkedin", "--login", "session")
 
 
+MARKETPLACE_DOMAINS = (
+    "noon.com", "jumia.com", "amazon.", "ebay.", "aliexpress.",
+    "carrefour", "souq.com", "talabat", "instashop")
+REFERENCE_DOMAINS = (
+    "wikipedia.org", "britannica.com", "sca.coffee", "ico.org")
+HIJRI_MONTHS = (
+    "محرم", "صفر", "ربيع الأول", "ربيع الثاني", "جمادى الأولى",
+    "جمادى الآخرة", "رجب", "شعبان", "رمضان", "شوال", "ذو القعدة",
+    "ذو الحجة", "هجري", "هـ")
+ARABIC_GREGORIAN_MONTHS = {
+    "يناير": 1, "فبراير": 2, "مارس": 3, "أبريل": 4, "ابريل": 4,
+    "مايو": 5, "يونيو": 6, "يوليو": 7, "أغسطس": 8, "اغسطس": 8,
+    "سبتمبر": 9, "أكتوبر": 10, "اكتوبر": 10, "نوفمبر": 11,
+    "ديسمبر": 12,
+}
+
+
+def clean_date(value: str) -> str:
+    """Clean Gregorian date display, or empty when not reliable.
+
+    Truncated Hijri fragments from search results are dropped rather
+    than shown half converted. ISO and RFC dates become YYYY-MM-DD.
+    """
+    raw = str(value or "").strip()
+    if not raw or any(month in raw for month in HIJRI_MONTHS):
+        return ""
+    iso = re.search(r"(20\d{2})-(\d{2})-(\d{2})", raw)
+    if iso:
+        return iso.group(0)
+    try:
+        from email.utils import parsedate_to_datetime
+        parsed = parsedate_to_datetime(raw)
+        if parsed is not None:
+            return parsed.date().isoformat()
+    except (TypeError, ValueError, OverflowError):
+        pass
+    for name, month in ARABIC_GREGORIAN_MONTHS.items():
+        match = re.search(
+            rf"(\d{{1,2}})\s+{re.escape(name)}\s+(20\d{{2}})", raw)
+        if match:
+            return (f"{match.group(2)}-{month:02d}-"
+                    f"{int(match.group(1)):02d}")
+    return ""
+
+
+def classify_source(source: dict, goal: str = "") -> dict:
+    """Label a source honestly and score goal relevance.
+
+    Product evidence requires the exact product or brand in the
+    source and a non marketplace page. Generic market pages are
+    competitor, marketplace, or reference context, never proof that
+    the product works or sells.
+    """
+    url = str(source.get("url") or "")
+    host = (urlparse(url).hostname or "").lower()
+    title = str(source.get("title") or "")
+    text = str(source.get("text") or "")
+    haystack = f"{title} {text} {host}".lower()
+    goal_lower = (goal or "").lower()
+    brand_terms = []
+    if any(w in goal_lower for w in ("دارنا", "darna")):
+        brand_terms = ["قهوة دارنا المختصة", "darna specialty coffee",
+                       "دارنا", "darna"]
+    exact_brand = any(term in haystack for term in brand_terms)
+    if any(domain in host for domain in MARKETPLACE_DOMAINS):
+        label = "marketplace"
+    elif exact_brand:
+        label = "product_evidence"
+    elif any(domain in host for domain in REFERENCE_DOMAINS):
+        label = "reference"
+    elif any(w in haystack for w in (
+            "coffee", "قهوة", "بن", "roaster", "محمصة")):
+        label = "competitor"
+    else:
+        label = "reference"
+    goal_words = {w for w in re.findall(
+        r"[a-z0-9\u0600-\u06ff]+", goal_lower) if len(w) > 3}
+    overlap = sum(1 for w in goal_words if w in haystack)
+    score = min(100, overlap * 12 + (40 if exact_brand else 0)
+                + (15 if label == "reference" else 0))
+    return {"source_type": label, "relevance_score": score,
+            "date_display": clean_date(source.get("date", ""))}
+
+
+def classify_sources(sources: list, goal: str = "") -> list:
+    out = []
+    for source in sources or []:
+        item = dict(source)
+        item.update(classify_source(item, goal))
+        item["date"] = item["date_display"]
+        out.append(item)
+    return out
+
+
 class ResearchUnavailable(Exception):
     """No live research source is configured or reachable."""
 

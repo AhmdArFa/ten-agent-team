@@ -12,10 +12,26 @@ from ..models import (AgentContract, ApprovalRequired, Task, goal_language,
 from ..ai_features import build_ai_features, pack_markdown
 from ..content_studio import (MOTION_TEMPLATES, reference_analysis,
                               word_caption_srt)
-from ..quality import (NO_PLACEHOLDER_RULE, blocking, check_tokens,
-                       find_placeholders, sanitize_copy)
+from ..quality import (NO_PLACEHOLDER_RULE, blocking, check_landing_html,
+                       check_tokens, find_meta_copy, find_placeholders,
+                       sanitize_copy)
 from ..reel_features import COMPONENT_KIT, docs_grounding
 from ..runtime import BaseAgent, run_sandboxed
+
+
+def _video_caption_language_ok(goal: str, job: dict) -> bool:
+    scenes = (job or {}).get("scenes") or (job or {}).get("captions") or []
+    if not scenes:
+        return (job or {}).get("status") == "unavailable"
+    arabic_goal = goal_language(goal) == "ar"
+    for scene in scenes:
+        has_arabic = any("\u0600" <= ch <= "\u06ff" for ch in str(scene))
+        has_latin = bool(re.search(r"[A-Za-z]", str(scene)))
+        if arabic_goal and (not has_arabic or has_latin):
+            return False
+        if not arabic_goal and has_arabic:
+            return False
+    return True
 
 
 class Designer(BaseAgent):
@@ -361,6 +377,38 @@ class VideoEditor(BaseAgent):
                 lines.append(line[:80])
         return (lines[:2] or fallback), ("model" if lines else "template")
 
+    def _scene_product(self, task: Task, goal: str, arabic: bool,
+                       coffee: bool) -> str:
+        if coffee:
+            return "قهوة دارنا المختصة" if arabic else "Darna Specialty Coffee"
+        deps = task.inputs.get("_deps") or {}
+        for dep in deps.values():
+            if isinstance(dep, dict):
+                doc = str(dep.get("design_brief") or "")
+                match = re.search(
+                    r"## Product\s*\n([^\n:]{3,80})", doc)
+                if match:
+                    return match.group(1).strip(" .-")
+        quoted = re.search(r"[\"«]([^\"»]{3,60})[\"»]", goal or "")
+        return quoted.group(1).strip() if quoted else ""
+
+    def _valid_scenes(self, lines: list, arabic: bool,
+                      product: str) -> bool:
+        if len(lines) != 4 or len(set(lines)) != 4:
+            return False
+        if product and product not in " ".join(lines):
+            return False
+        for line in lines:
+            if find_placeholders(line) or find_meta_copy(line):
+                return False
+            has_arabic = any("\u0600" <= ch <= "\u06ff" for ch in line)
+            has_latin = bool(re.search(r"[A-Za-z]", line))
+            if arabic and (not has_arabic or has_latin):
+                return False
+            if not arabic and has_arabic:
+                return False
+        return True
+
     def write_scenes(self, ctx, task: Task) -> tuple:
         """Four scene lines: hook, product, benefits, call to action."""
         explicit = task.inputs.get("captions")
@@ -385,12 +433,14 @@ class VideoEditor(BaseAgent):
                         "Clear quality from day one",
                         "A result that saves you time",
                         "Order now and get started"]
+        product = self._scene_product(task, goal, arabic, coffee)
         if explicit:
             lines = [sanitize_copy(str(c)) for c in explicit
                      if sanitize_copy(str(c))]
-            # Pad explicit captions into four scenes with the fallback.
             merged = (lines + fallback[len(lines):])[:4]
-            return merged, "template"
+            if self._valid_scenes(merged, arabic, product):
+                return merged, "template"
+            return fallback, "repaired_template"
         if not goal:
             return fallback, "template"
         self.use_tool("model")
@@ -402,8 +452,12 @@ class VideoEditor(BaseAgent):
             "per line, in the goal language. Scene 1 hook with the "
             "product name, scene 2 product quality, scene 3 benefit "
             "or offer, scene 4 call to action with price if the goal "
-            "states one. Output only the four lines, no numbering, "
-            "no quotes. " + NO_PLACEHOLDER_RULE,
+            "states one. "
+            + (f"Use this exact product name: {product}. "
+               if product else "")
+            + "Never transliterate the product name. Output only "
+            "the four lines, no numbering, no quotes. "
+            + NO_PLACEHOLDER_RULE,
             system="You are the video editor of a ten agent team. "
                    "Scene lines only, nothing else.",
             fallback="\n".join(fallback))
@@ -415,14 +469,19 @@ class VideoEditor(BaseAgent):
                 re.sub(r"^\s*[-*\d.)]+\s*", "", raw).strip().strip('"'))
             if line and not find_placeholders(line):
                 lines.append(line[:80])
-        if len(lines) >= 4:
-            return lines[:4], "model"
+        candidate = (lines[:4] if len(lines) >= 4 else
+                     (lines + fallback[len(lines):])[:4])
+        if lines and self._valid_scenes(candidate, arabic, product):
+            return candidate, "model"
         if lines:
-            return (lines + fallback[len(lines):])[:4], "model"
+            # Garbled transliteration, wrong language, missing exact
+            # product name, or meta wording: never ship it. Fall
+            # back to clean brief derived captions, labelled.
+            return fallback, "repaired_template"
         return fallback, "template"
 
     def render_scene_video(self, workdir: Path, scenes: list,
-                           seconds_per_scene: float = 3.5,
+                           seconds_per_scene: float = 4.0,
                            motion_templates: list | None = None) -> dict:
         """Built in scene renderer: designed frames, zoom, captions.
 
@@ -520,7 +579,7 @@ class VideoEditor(BaseAgent):
                         f"force_style='{style}'[vout]",
                         "-map", "[vout]", "-map", "4:a",
                         "-c:v", "libx264", "-c:a", "aac",
-                        "-pix_fmt", "yuv420p", "-shortest", str(out)]
+                        "-pix_fmt", "yuv420p", "-t", str(total), str(out)]
             burn_job = run_sandboxed(burn_cmd, workdir, timeout_s=180)
             if burn_job["returncode"] == 0 and out.exists():
                 captions_burned = True
@@ -539,7 +598,7 @@ class VideoEditor(BaseAgent):
                    "-filter_complex", filter_complex,
                    "-map", "[base]", "-map", "4:a",
                    "-c:v", "libx264", "-c:a", "aac",
-                   "-pix_fmt", "yuv420p", "-shortest", str(out)]
+                   "-pix_fmt", "yuv420p", "-t", str(total), str(out)]
             job = run_sandboxed(cmd, workdir, timeout_s=180)
         probe = self.probe(out) if job and job["returncode"] == 0 \
             else {"available": False}
@@ -555,6 +614,8 @@ class VideoEditor(BaseAgent):
             "motion_templates": chosen_templates,
             "motion_template_kit": MOTION_TEMPLATES,
             "duration_target_s": total,
+            "caption_timing": {"seconds_per_scene": seconds_per_scene,
+                               "last_caption_end_s": total},
             "command": cmd, "job": job, "probe": probe,
         }
         if captions_note:
@@ -671,7 +732,7 @@ class VideoEditor(BaseAgent):
                 result["reframes"] = self.reframe_outputs(
                     workdir, result["output_path"])
                 word_srt = workdir / "captions_word_by_word.srt"
-                word_srt.write_text(word_caption_srt(scenes),
+                word_srt.write_text(word_caption_srt(scenes, 4.0),
                                     encoding="utf-8")
                 result["word_captions_path"] = str(word_srt)
                 result["word_captions_file"] = word_srt.name
@@ -993,11 +1054,20 @@ class Hands(BaseAgent):
                 ],
             }
         else:
-            product = sanitize_copy(str(copy.get("product") or "")) or \
-                sanitize_copy(str(title)) or "Our product"
+            candidate = sanitize_copy(str(copy.get("product") or "")) or \
+                sanitize_copy(str(title))
+            # A goal sentence is not a product name. Meta wording or
+            # a long instruction title becomes a clean generic name
+            # instead of leaking the job into consumer copy.
+            if not candidate or find_meta_copy(candidate) or \
+                    len(candidate) > 60 or candidate == sanitize_copy(goal):
+                candidate = "منتجنا" if arabic else "Our product"
+            product = candidate
             defaults = {
                 "product": product,
-                "headline": product,
+                "headline": (f"{product}، جودة واضحة من أول مرة"
+                             if arabic else
+                             f"{product}, clear quality from day one"),
                 "body": ("منتج مصمم بعناية عشان يوفر عليك الوقت ويوصلك "
                          "لنتيجة واضحة من أول استخدام."
                          if arabic else
@@ -1010,11 +1080,11 @@ class Hands(BaseAgent):
                           "Special launch price for a limited time "
                           "with direct support"),
                 "benefits": (["نتيجة واضحة من أول يوم",
-                              "تصميم وبناء ومراجعة في مكان واحد",
+                              "تجربة سهلة من أول استخدام",
                               "دعم مباشر بعد الشراء"]
                              if arabic else
                              ["A clear result from day one",
-                              "Design, build, and review in one place",
+                              "An easy experience from first use",
                               "Direct support after you buy"]),
                 "how": (["اختار الباقة المناسبة ليك",
                          "أكد الطلب في دقيقة واحدة",
@@ -1039,6 +1109,8 @@ class Hands(BaseAgent):
 
         def pick(key):
             value = sanitize_copy(str(copy.get(key) or ""))
+            if value and find_meta_copy(value):
+                value = ""
             return value or defaults[key]
 
         product = pick("product")
@@ -1048,9 +1120,16 @@ class Hands(BaseAgent):
         price = pick("price")
         offer = pick("offer")
         benefits = [sanitize_copy(str(b)) for b in (copy.get("benefits") or [])
-                    if sanitize_copy(str(b))][:3] or defaults["benefits"]
+                    if sanitize_copy(str(b))
+                    and not find_meta_copy(str(b))][:3]
+        for fallback_benefit in defaults["benefits"]:
+            if len(benefits) >= 3:
+                break
+            if fallback_benefit not in benefits:
+                benefits.append(fallback_benefit)
         how = [sanitize_copy(str(b)) for b in (copy.get("how") or [])
-               if sanitize_copy(str(b))][:3] or defaults["how"]
+               if sanitize_copy(str(b))
+               and not find_meta_copy(str(b))][:3] or defaults["how"]
         faq = []
         for item in (copy.get("faq") or []):
             if isinstance(item, dict):
@@ -1060,7 +1139,7 @@ class Hands(BaseAgent):
                 q, a = sanitize_copy(str(item[0])), sanitize_copy(str(item[1]))
             else:
                 continue
-            if q and a:
+            if q and a and not find_meta_copy(q + " " + a):
                 faq.append((q, a))
         faq = faq[:4] or defaults["faq"]
         title = product
@@ -1075,16 +1154,30 @@ class Hands(BaseAgent):
                        "to your door."),
             "badge": "الأكثر طلبا" if arabic else "Best seller",
             "weight": "250 جرام" if arabic else "250g",
-            "testimonial_h": "عملاؤنا بيقولوا إيه" if arabic
-            else "What customers say",
+            "testimonial_h": "رأي عميل (نموذج توضيحي)" if arabic
+            else "Customer story (sample testimonial)",
             "testimonial": (
                 "أفضل تجربة شراء جربتها، الجودة ثابتة والتوصيل سريع، "
                 "وبقيت بطلب كل شهر." if arabic else
                 "The best buying experience I have had. Consistent "
                 "quality, fast delivery, and I now order every month."),
-            "testimonial_by": "عميلة من القاهرة" if arabic
-            else "A customer in Cairo",
+            "testimonial_by": "نموذج توضيحي، مش رأي عميل حقيقي"
+            if arabic else
+            "Sample testimonial, not a real customer quote",
         }
+        testimonial_source = "sample"
+        supplied_testimonial = sanitize_copy(
+            str(copy.get("testimonial") or ""))
+        if supplied_testimonial and copy.get(
+                "testimonial_source") == "user":
+            labels["testimonial"] = supplied_testimonial
+            labels["testimonial_by"] = sanitize_copy(
+                str(copy.get("testimonial_by") or "")) or labels[
+                    "testimonial_by"]
+            labels["testimonial_h"] = (
+                "عملاؤنا بيقولوا إيه" if arabic
+                else "What customers say")
+            testimonial_source = "user"
         esc = html.escape
         benefit_cards = "\n".join(
             f'<article class="benefit"><h3>{esc(b)}</h3></article>'
@@ -1172,6 +1265,9 @@ class Hands(BaseAgent):
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; frame-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'self'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta http-equiv="X-Content-Type-Options" content="nosniff">
 <title>{esc(title)}</title>
 <meta name="description" content="{esc(body_text[:150])}">
 <link rel="stylesheet" href="style.css">
@@ -1215,7 +1311,7 @@ class Hands(BaseAgent):
 <span class="offer">{esc(offer)}</span></div>
 <button id="cta-price" type="button">{esc(cta_text)}</button>
 </section>
-<section data-section="testimonial" data-component="testimonial">
+<section data-section="testimonial" data-component="testimonial" data-testimonial-source="{testimonial_source}">
 <h2>{esc(labels['testimonial_h'])}</h2>
 <blockquote class="testimonial"><p>{esc(labels['testimonial'])}</p>
 <cite>{esc(labels['testimonial_by'])}</cite></blockquote>
@@ -1270,6 +1366,7 @@ class Hands(BaseAgent):
                          "body": body_text, "cta": cta_text,
                          "price": price, "offer": offer,
                          "benefits": benefits, "how": how,
+                         "testimonial_source": testimonial_source,
                          "faq": [list(pair) for pair in faq]},
                 "sections": ["hero", "benefits", "how", "price",
                              "testimonial", "faq", "cta", "footer"],
@@ -1355,7 +1452,11 @@ class Hands(BaseAgent):
             'numbers or claims", "cta": "button text, at most 3 words", '
             '"benefits": ["three short benefit lines, specific to '
             'this goal, no invented numbers"]} '
-            + NO_PLACEHOLDER_RULE)
+            "Write consumer product copy only. Never mention the "
+            "launch bundle, research service, design system, landing "
+            "page, content pack, or FAQ as a benefit. Benefits are "
+            "product benefits for the customer. Never invent a "
+            "customer testimonial. " + NO_PLACEHOLDER_RULE)
         system = (f"You are the builder of a ten agent team writing "
                   f"landing copy in {lang}. JSON only.")
         generated = ctx.generate(self.contract.name, prompt,
@@ -1391,19 +1492,22 @@ class Hands(BaseAgent):
         for key, limit in (("product", 80), ("headline", 120), ("body", 400),
                            ("cta", 40), ("price", 60), ("offer", 160)):
             value = sanitize_copy(str(copy.get(key) or ""))
-            if value and not find_placeholders(value):
+            if value and not find_placeholders(value) \
+                    and not find_meta_copy(value):
                 clean[key] = value[:limit]
         benefits = []
         for item in (copy.get("benefits") or [])[:3]:
             value = sanitize_copy(str(item or ""))
-            if value and not find_placeholders(value):
+            if value and not find_placeholders(value) \
+                    and not find_meta_copy(value):
                 benefits.append(value[:120])
         if benefits:
             clean["benefits"] = benefits
         how = []
         for item in (copy.get("how") or [])[:3]:
             value = sanitize_copy(str(item or ""))
-            if value and not find_placeholders(value):
+            if value and not find_placeholders(value) \
+                    and not find_meta_copy(value):
                 how.append(value[:140])
         if how:
             clean["how"] = how
@@ -1412,7 +1516,8 @@ class Hands(BaseAgent):
             if isinstance(item, dict):
                 q = sanitize_copy(str(item.get("q") or ""))
                 a = sanitize_copy(str(item.get("a") or ""))
-                if q and a and not find_placeholders(q + a):
+                if q and a and not find_placeholders(q + a) \
+                        and not find_meta_copy(q + " " + a):
                     faq.append({"q": q[:140], "a": a[:240]})
         if faq:
             clean["faq"] = faq
@@ -1448,6 +1553,12 @@ class Hands(BaseAgent):
             "specific_copy": bool(copy.get("price")
                                   and copy.get("product")),
             "brand_and_content": True,
+            "meta_copy_free": not any(
+                f["check"] in ("meta_copy_leakage",
+                               "unlabelled_testimonial")
+                for f in check_landing_html(landing_html)),
+            "video_caption_language": _video_caption_language_ok(
+                task.inputs.get("goal", ""), job),
         }
         pack = build_ai_features(
             ctx, self.contract.name, task.inputs.get("goal", ""),

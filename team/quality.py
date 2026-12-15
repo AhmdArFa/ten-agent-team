@@ -55,6 +55,29 @@ def find_placeholders(text: str) -> list:
     return found
 
 
+META_COPY_PATTERNS = (
+    re.compile(r"(?i)\b(?:launch bundle|launch package|research service|"
+               r"design system|landing page|content pack|brand kit|"
+               r"cost ledger|task graph|quality review)\b"),
+    re.compile(r"حزمة إطلاق|حزمة الإطلاق|خدمة البحث|نظام تصميم|"
+               r"نظام التصميم|صفحة هبوط|صفحة الهبوط|حزمة محتوى|"
+               r"دفتر تكلفة|مراجعة جودة"),
+    re.compile(r"(?i)\bfaq\b\s+(?:as|is)\s+(?:a\s+)?benefit"),
+    re.compile(r"الأسئلة الشائعة\s+(?:ميزة|من المزايا)"),
+)
+
+
+def find_meta_copy(text: str) -> list:
+    """Goal or process wording that must not leak into consumer copy."""
+    found = []
+    for pattern in META_COPY_PATTERNS:
+        for match in pattern.finditer(text or ""):
+            snippet = match.group(0).strip()
+            if snippet and snippet not in found:
+                found.append(snippet)
+    return found
+
+
 def sanitize_copy(text: str, generic: str = "") -> str:
     """Remove placeholder markers, keeping natural readable copy.
 
@@ -221,6 +244,8 @@ class _PageParser(HTMLParser):
         self._control = None
         self.text_parts = []
         self.style_text = ""
+        self.sections = []
+        self.testimonial_attrs = []
 
     def handle_starttag(self, tag, attrs):
         attr = dict(attrs)
@@ -236,6 +261,10 @@ class _PageParser(HTMLParser):
             self.images.append(attr)
         elif tag in ("button", "a"):
             self._control = [tag, attr, ""]
+        if attr.get("data-section"):
+            self.sections.append(attr["data-section"])
+            if attr["data-section"] == "testimonial":
+                self.testimonial_attrs.append(attr)
 
     def handle_endtag(self, tag):
         if tag == "title":
@@ -291,6 +320,33 @@ def check_landing_html(html_text: str, tokens: dict | None = None) -> list:
             f"Placeholder text is visible on the page: \"{snippet[:80]}\".",
             "Replace it with final copy. If the name is unknown, use a "
             "clear generic name from the goal, never a fill-in marker."))
+    # Consumer copy must sell the product, not describe the job that
+    # produced the page. FAQ as a section heading is fine; FAQ sold
+    # as a benefit, or launch bundle wording in the hero, is not.
+    hero_and_benefits = visible_text
+    for snippet in find_meta_copy(hero_and_benefits):
+        findings.append(_finding(
+            "meta_copy_leakage", "high",
+            f"Goal or process wording leaked into consumer copy: "
+            f"\"{snippet[:80]}\".",
+            "Rewrite as a product benefit from the design brief. "
+            "Never sell the launch bundle, research, design system, "
+            "or landing page to the customer."))
+    if "testimonial" in parser.sections:
+        sample_labels = ("نموذج توضيحي", "مثال توضيحي",
+                         "sample testimonial", "illustrative example")
+        labelled = any(
+            attr.get("data-testimonial-source") in ("sample", "user")
+            for attr in parser.testimonial_attrs) or any(
+                label in visible_text.lower()
+                for label in sample_labels)
+        if not labelled:
+            findings.append(_finding(
+                "unlabelled_testimonial", "high",
+                "A testimonial is presented without a sample label "
+                "or a user supplied source marker.",
+                "Label it clearly as a sample, or remove it until "
+                "the owner supplies a real testimonial."))
     arabic = any("\u0600" <= ch <= "\u06ff" for ch in visible_text)
     lang = (parser.html_attrs.get("lang") or "").lower()
     direction = (parser.html_attrs.get("dir") or "").lower()

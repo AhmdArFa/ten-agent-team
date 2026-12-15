@@ -10,6 +10,8 @@ from ..elephant_goldfish import (blind_review, build_design_brief,
 from ..quality import (NO_PLACEHOLDER_RULE, blocking,
                        check_landing_html, sanitize_copy)
 from ..reel_features import security_scan
+from ..research import classify_sources
+from ..ai_features import quality_score
 from ..runtime import BaseAgent
 
 
@@ -210,6 +212,14 @@ class Researcher(BaseAgent):
               retrieved_for_question: bool = False) -> dict:
         """Every claim carries a citation. No citation, no claim."""
         lines = ["# Research brief", ""]
+        if sources and not any(
+                s.get("source_type") == "product_evidence"
+                for s in sources):
+            lines += [
+                "Evidence scope: market context only. These sources "
+                "describe the market, competitors, marketplaces, or "
+                "general reference material. They do not prove claims "
+                "about this specific product.", ""]
         abstentions = []
         flagged = []
         for q in questions:
@@ -237,13 +247,21 @@ class Researcher(BaseAgent):
             for _, i, s in matches[:3]:
                 lines.append(
                     f"- {s.get('text', '').strip()} [S{i}] "
-                    f"({s.get('title', 'untitled')}, {s.get('date', 'undated')}, "
+                    f"({s.get('title', 'untitled')}, "
+                    f"{s.get('source_type', 'reference')}, "
+                    f"relevance {s.get('relevance_score', 0)}, "
+                    f"{s.get('date_display') or s.get('date') or 'undated'}, "
                     f"{s.get('url', 'no url')})"
                 )
             lines.append("")
         lines.append("## Sources")
         for i, s in enumerate(sources, start=1):
-            lines.append(f"- [S{i}] {s.get('title', '')} ({s.get('date', '')}) {s.get('url', '')}")
+            lines.append(
+                f"- [S{i}] {s.get('title', '')} "
+                f"[{s.get('source_type', 'reference')}, relevance "
+                f"{s.get('relevance_score', 0)}] "
+                f"({s.get('date_display') or s.get('date') or 'undated'}) "
+                f"{s.get('url', '')}")
         return {"brief": "\n".join(lines) + "\n", "abstentions": abstentions,
                 "flagged": flagged}
 
@@ -278,8 +296,16 @@ class Researcher(BaseAgent):
             research_origin = live["origin"]
             research_detail = live["detail"]
             retrieved = bool(sources)
+        goal_text = task.inputs.get("goal", "") or " ".join(questions)
+        sources = classify_sources(sources, goal_text)
+        evidence_scope = (
+            "product_evidence" if any(
+                s.get("source_type") == "product_evidence"
+                for s in sources)
+            else "market_context_only" if sources else "no_sources")
         result = self.brief(questions, sources,
                             retrieved_for_question=retrieved)
+        result["evidence_scope"] = evidence_scope
         if not sources and research_detail:
             result["brief"] = (
                 result["brief"].rstrip()
@@ -294,7 +320,10 @@ class Researcher(BaseAgent):
             self.use_tool("model")
             source_block = "\n".join(
                 f"[S{i}] {s.get('title', 'untitled')} "
-                f"({s.get('date', 'undated')}, {s.get('url', 'no url')}): "
+                f"[{s.get('source_type', 'reference')}, relevance "
+                f"{s.get('relevance_score', 0)}] "
+                f"({s.get('date_display') or 'undated'}, "
+                f"{s.get('url', 'no url')}): "
                 f"{s.get('text', '')}"
                 for i, s in enumerate(sources, start=1))
             lang = language_name(goal_language(
@@ -308,7 +337,11 @@ class Researcher(BaseAgent):
                 "with its citation like [S1]. If a question is not "
                 "answered by the sources, write an explicit abstention "
                 "for it. Never add facts, numbers, or sources that are "
-                "not listed above. " + NO_PLACEHOLDER_RULE,
+                "not listed above. Competitor, marketplace, and "
+                "reference sources are market context only: never "
+                "claim they support this specific product. State "
+                "market context only when there is no product "
+                "evidence source. " + NO_PLACEHOLDER_RULE,
                 system=(f"You are the researcher of a ten agent team. "
                         f"Write in {lang}. Citations or abstention, "
                         "nothing else."),
@@ -317,7 +350,9 @@ class Researcher(BaseAgent):
             # without citations is discarded for the deterministic brief.
             if generated["mode"] == "model" and "[S" in generated["text"]:
                 sources_list = "\n".join(
-                    f"- [S{i}] {s.get('title', '')} ({s.get('date', '')}) "
+                    f"- [S{i}] {s.get('title', '')} "
+                    f"[{s.get('source_type', 'reference')}] "
+                    f"({s.get('date_display') or 'undated'}) "
                     f"{s.get('url', '')}"
                     for i, s in enumerate(sources, start=1))
                 result["brief"] = (sanitize_copy(generated["text"])
@@ -331,16 +366,22 @@ class Researcher(BaseAgent):
         self.use_tool("artifact_write")
         art = ctx.artifact(self.contract.name, "research_brief.md", result["brief"],
                            {"inputs": ["sources"], "tools": ["source_read"],
-                            "abstentions": result["abstentions"],
+                            "evidence_scope": evidence_scope,
+                "abstentions": result["abstentions"],
                             "mode": mode, "model": model_name,
                             "research_origin": research_origin})
         public_sources = [
             {"title": s.get("title", ""), "url": s.get("url", ""),
-             "date": s.get("date", ""), "origin": s.get("origin", research_origin)}
+             "date": s.get("date_display", ""),
+             "date_display": s.get("date_display", ""),
+             "source_type": s.get("source_type", "reference"),
+             "relevance_score": s.get("relevance_score", 0),
+             "origin": s.get("origin", research_origin)}
             for s in sources]
         sources_art = ctx.artifact(
             self.contract.name, "research_sources.json",
             {"origin": research_origin, "detail": research_detail,
+             "evidence_scope": evidence_scope,
              "sources": public_sources},
             {"inputs": ["research_brief.md"], "tools": ["source_read"]})
         return {"brief_artifact": art["id"],
@@ -348,6 +389,7 @@ class Researcher(BaseAgent):
                 "sources": public_sources,
                 "research_origin": research_origin,
                 "research_detail": research_detail,
+                "evidence_scope": evidence_scope,
                 "abstentions": result["abstentions"],
                 "flagged": result["flagged"], "mode": mode,
                 "acceptance_passed": "[S" in result["brief"] or bool(result["abstentions"])}
@@ -494,20 +536,50 @@ class Reviewer(BaseAgent):
                 checks["video_scenes_and_duration"] = bool(
                     job.get("scene_count", 0) >= 4
                     and probe.get("duration_s", 0) >= 10)
+        if "video" in deps:
+            job = deps["video"].get("job") or {}
+            scenes = job.get("scenes") or job.get("captions") or []
+            goal_for_lang = task.inputs.get("goal", "")
+            if scenes and goal_for_lang:
+                arabic_goal = goal_language(goal_for_lang) == "ar"
+                checks["video_caption_language"] = all(
+                    (any("\u0600" <= ch <= "\u06ff" for ch in str(sc))
+                     and not re.search(r"[A-Za-z]", str(sc)))
+                    if arabic_goal else
+                    not any("\u0600" <= ch <= "\u06ff"
+                            for ch in str(sc))
+                    for sc in scenes)
+                timing = job.get("caption_timing") or {}
+                probe = job.get("probe") or {}
+                if timing and probe.get("duration_s"):
+                    checks["video_captions_cover_duration"] = bool(
+                        timing.get("last_caption_end_s", 0)
+                        >= min(probe["duration_s"],
+                               job.get("duration_target_s", 0)) - 0.6)
         if "blind_recheck" in deps:
             checks["blind_review_passed"] = (
                 deps["blind_recheck"].get("decision") == "pass")
         if "ai_features" in deps:
             pack = deps["ai_features"].get("ai_features") or {}
             if "build" in deps or "video" in deps:
+                quality = pack.get("quality") or {}
+                # Missing optional outputs lower the score without
+                # blocking. A blocking defect always blocks.
                 checks["ai_quality_score"] = bool(
-                    (pack.get("quality") or {}).get("score", 0) >= 70)
+                    quality.get("score", 0) >= 70
+                    or not quality.get("blocking_failures"))
             checks["brand_and_content_present"] = bool(
                 pack.get("brand_kit") and pack.get("content_pack"))
             lint = pack.get("caption_lint") or {}
             if lint:
                 checks["caption_lint_not_fail"] = (
-                    lint.get("verdict") != "fail")
+                    lint.get("verdict") == "pass")
+            variants = pack.get("variants") or {}
+            if variants:
+                checks["variants_distinct"] = all(
+                    len({str(v).strip().lower()
+                         for v in variants.get(key) or []}) >= 3
+                    for key in ("headlines", "video_hooks", "ctas"))
         # Concrete UI quality checks on the produced landing page:
         # contrast, heading hierarchy, alt text, control labels, RTL.
         # Blocking findings fail a named check and become annotations,
@@ -526,6 +598,12 @@ class Reviewer(BaseAgent):
         if landing_html:
             ui_findings = check_landing_html(landing_html, design_tokens)
             checks["landing_ui_quality"] = not blocking(ui_findings)
+            checks["meta_copy_free"] = not any(
+                f["check"] == "meta_copy_leakage"
+                for f in ui_findings)
+            checks["testimonial_labelled"] = not any(
+                f["check"] == "unlabelled_testimonial"
+                for f in ui_findings)
         # Safe security check, Strix pattern bounded to our own
         # generated artifacts. Critical findings block approval.
         # Nothing external is scanned, probed, or exploited.
@@ -546,8 +624,9 @@ class Reviewer(BaseAgent):
                 scan_inputs["generated_wrapper.py"] = wrapper["module"]
             docs = deps["build"].get("docs_grounding") or {}
             if docs:
-                checks["docs_grounding_present"] = bool(
-                    docs.get("sources"))
+                checks["docs_grounding_honest"] = bool(
+                    docs.get("sources")
+                    or docs.get("status") == "not_applicable")
                 checks["no_deprecated_apis"] = not any(
                     w.get("severity") == "high"
                     for w in docs.get("deprecated_warnings") or [])
@@ -567,6 +646,35 @@ class Reviewer(BaseAgent):
         result["security"] = security
         pack = ((deps.get("ai_features") or {}).get("ai_features") or {})
         result["caption_lint"] = pack.get("caption_lint") or {}
+        final_checks = dict(pack.get("quality_checks") or {})
+        final_checks["reviewer_approved"] = (
+            result["decision"] == "approved")
+        final_checks.setdefault(
+            "caption_lint_pass",
+            result["caption_lint"].get("verdict") == "pass")
+        if "variants_distinct" in checks:
+            final_checks["variants_distinct"] = checks[
+                "variants_distinct"]
+        if "meta_copy_free" in checks:
+            final_checks["meta_copy_free"] = checks["meta_copy_free"]
+        if "video_caption_language" in checks:
+            final_checks["video_caption_language"] = checks[
+                "video_caption_language"]
+        # Base rubric facts from the pack quality breakdown.
+        for key in ("research_citations", "landing_sections",
+                    "no_placeholders", "video_scenes",
+                    "specific_copy", "brand_and_content"):
+            if key not in final_checks:
+                earned = ((pack.get("quality") or {}).get(
+                    "breakdown") or {}).get(key, {}).get("earned", 0)
+                final_checks[key] = bool(earned)
+        result["final_quality"] = quality_score(final_checks)
+        result["quality_gate"] = {
+            "decision": result["decision"],
+            "reason": result["reason"],
+            "failing_checks": result["failing_checks"],
+            "final_quality": result["final_quality"],
+        }
         for platform, report in (
                 result["caption_lint"].get("platforms") or {}).items():
             for finding in report.get("findings") or []:

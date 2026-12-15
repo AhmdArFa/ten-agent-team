@@ -554,16 +554,34 @@ class Store:
             day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
         plans = {p["code"]: p for p in self.list_plans()}
         users = self.list_users()
-        revenue = sum(plans.get(u["plan_code"], {}).get("price_egp", 0)
-                      for u in users if u["active"] and u["role"] != "admin")
+        # Paid means assigned to a paid plan, admin included. The
+        # revenue figure is an estimate from assigned plan prices,
+        # never collected money, and uses the same user set.
+        paid = [u for u in users if u["active"]
+                and plans.get(u["plan_code"], {}).get("price_egp", 0) > 0]
+        revenue = sum(plans[u["plan_code"]]["price_egp"] for u in paid)
         with self._conn() as c:
+            # Same source as account usage: runs created this month
+            # joined to their ledger rows. Headline totals cover
+            # user owned runs so they reconcile with account pages;
+            # system runs are reported separately, never mixed in.
             runs_month = c.execute(
-                "SELECT COUNT(*) n FROM runs WHERE created_at>=?",
-                (start,)).fetchone()["n"]
+                "SELECT COUNT(*) n FROM runs WHERE created_at>=? "
+                "AND user_id IS NOT NULL", (start,)).fetchone()["n"]
+            system_runs = c.execute(
+                "SELECT COUNT(*) n FROM runs WHERE created_at>=? "
+                "AND user_id IS NULL", (start,)).fetchone()["n"]
             row = c.execute(
-                "SELECT COALESCE(SUM(input_tokens+output_tokens),0) tok, "
-                "COALESCE(SUM(cost),0) cost FROM ledger "
-                "WHERE created_at>=?", (start,)).fetchone()
+                "SELECT COALESCE(SUM(l.input_tokens+l.output_tokens),0) tok, "
+                "COALESCE(SUM(l.cost),0) cost FROM ledger l "
+                "JOIN runs r ON r.id=l.run_id "
+                "WHERE r.created_at>=? AND r.user_id IS NOT NULL",
+                (start,)).fetchone()
+            system_row = c.execute(
+                "SELECT COALESCE(SUM(l.input_tokens+l.output_tokens),0) tok "
+                "FROM ledger l JOIN runs r ON r.id=l.run_id "
+                "WHERE r.created_at>=? AND r.user_id IS NULL",
+                (start,)).fetchone()
             run_rows = c.execute(
                 "SELECT r.id, r.status, r.created_at, r.user_id, "
                 "u.email, u.plan_code FROM runs r "
@@ -580,13 +598,20 @@ class Store:
             })
         return {
             "users": len(users),
-            "paid_users": sum(1 for u in users
-                              if u["active"] and u["role"] != "admin"
-                              and plans.get(u["plan_code"], {})
-                              .get("price_egp", 0) > 0),
+            "paid_users": len(paid),
+            "paid_users_definition": (
+                "Active users assigned to a paid plan, admin included."),
             "revenue_estimate_egp": revenue,
+            "revenue_estimate_note": (
+                "Estimate from assigned paid plan prices. No payment "
+                "is collected by this system yet."),
             "runs_this_month": runs_month,
             "tokens_this_month": int(row["tok"]),
             "model_cost_this_month": round(float(row["cost"]), 6),
+            "system_runs_this_month": system_runs,
+            "system_tokens_this_month": int(system_row["tok"]),
+            "usage_source": (
+                "User owned runs created this month joined to ledger, "
+                "same source as account usage. System runs separate."),
             "recent_runs": runs,
         }

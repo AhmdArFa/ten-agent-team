@@ -269,7 +269,10 @@ class TestMakerAgents(TeamTestCase):
         # heading present and wrapping, no truncation.
         self.assertIn(f"background: {colors['canvas']}", html_text)
         self.assertIn(f"color: {colors['text']}", html_text)
-        self.assertIn(f"<h1>{title}</h1>", html_text)
+        # The goal sentence itself must not leak into consumer copy.
+        self.assertNotIn(title, html_text)
+        self.assertIn("<h1>منتجنا، جودة واضحة من أول مرة</h1>",
+                      html_text)
         self.assertIn('lang="ar" dir="rtl"', html_text)
         self.assertIn("overflow-wrap: break-word", css)
         self.assertNotIn("text-overflow: ellipsis", css)
@@ -683,8 +686,13 @@ class TestModelProvider(TeamTestCase):
         self.assertIn("MODEL HEADLINE", contents["landing/index.html"])
         self.assertIn("MODEL REVIEW", contents["review_notes.md"])
         job = json.loads(contents["video_job.json"])
-        self.assertEqual(job["captions_written_by"], "model")
-        self.assertIn("MODEL CAPTION ONE", job["captions"])
+        # English model captions for an Arabic goal are rejected
+        # and repaired to clean Arabic captions, labelled honestly.
+        self.assertEqual(job["captions_written_by"],
+                         "repaired_template")
+        self.assertTrue(all(any("\u0600" <= ch <= "\u06ff"
+                                for ch in caption)
+                            for caption in job["captions"]))
         # Every model call reported usage 111 + 55, cost 2 per 1k.
         rows = [r for r in self.store.ledger_rows(result["run_id"])
                 if r["kind"] == "model"]
@@ -1697,6 +1705,287 @@ class ContentStudioTests(TeamTestCase):
         self.assertFalse(names["apify_mcp"]["available"])
         self.assertIn("No account scraping",
                       names["apify_mcp"]["detail"])
+
+
+class BadModelProvider:
+    """Mock real model returning the live defects on purpose."""
+    is_real = True
+    name = "badmock"
+    model = "badmock-1"
+    source = "test"
+    cost_per_1k_tokens = 0.0
+
+    def complete(self, prompt, system=""):
+        if "brand and content pack" in prompt:
+            text = json.dumps({
+                "tagline": "طعم حلو",
+                "instagram": "قهوة دارنا المختصة جميلة جدا",
+                "facebook": "قهوة دارنا المختصة جميلة جدا",
+                "linkedin": "قهوة دارنا المختصة جميلة جدا",
+                "x": "قهوة دارنا المختصة جميلة جدا #a #b #c #d",
+                "headlines": ["نفس العنوان", "نفس العنوان", "نفس العنوان"],
+                "recommended": "الأول",
+            }, ensure_ascii=False)
+        elif "scene lines" in prompt:
+            text = ("Bohemian Fazil 250g coffee\n"
+                    "Order today, cash on delivery\n"
+                    "Premium taste, delivered to your door\n"
+                    "Darna coffee, order now")
+        elif "landing page copy" in prompt:
+            text = json.dumps({
+                "headline": "ابن حزمة إطلاق بن عربي فاخر",
+                "body": "خدمة البحث ونظام تصميم وصفحة هبوط",
+                "cta": "اطلب دلوقتي",
+                "benefits": ["خدمة البحث", "نظام تصميم", "صفحة هبوط"],
+            }, ensure_ascii=False)
+        else:
+            text = "none"
+        return {"text": text, "model": self.model,
+                "provider": self.name, "input_tokens": 20,
+                "output_tokens": 20, "usage_estimated": False}
+
+    def status(self):
+        return {"mode": "model", "provider": self.name,
+                "model": self.model, "source": "test", "detail": ""}
+
+
+class QualityGateDefectTests(TeamTestCase):
+    GOAL_AR = ("ابن حزمة إطلاق كاملة لقهوة دارنا المختصة: بن عربي "
+               "فاخر 250 جرام بسعر 349 جنيه لعشاق القهوة في مصر")
+
+    def bad_ctx(self):
+        run_id = self.store.create_run(self.GOAL_AR, 200000)
+        return RunContext(self.store, run_id, 200000,
+                          provider=BadModelProvider())
+
+    def test_quality_never_100_with_blocking_failures(self):
+        from team.ai_features import quality_score
+        base = {"research_citations": True, "landing_sections": True,
+                "no_placeholders": True, "video_scenes": True,
+                "specific_copy": True, "brand_and_content": True}
+        for key in ("caption_lint_pass", "reviewer_approved",
+                    "variants_distinct", "meta_copy_free",
+                    "video_caption_language"):
+            score = quality_score({**base, key: False})
+            self.assertLess(score["score"], 100, key)
+            self.assertIn(key, score["blocking_failures"])
+
+    def test_bad_model_captions_and_variants_repaired(self):
+        from team.ai_features import build_ai_features
+        pack = build_ai_features(
+            self.bad_ctx(), "hands", self.GOAL_AR, [], None,
+            quality_checks={"research_citations": True,
+                            "landing_sections": True,
+                            "no_placeholders": True,
+                            "video_scenes": True,
+                            "specific_copy": True,
+                            "brand_and_content": True})
+        self.assertEqual(pack["caption_lint"]["verdict"], "pass",
+                         pack["caption_lint"])
+        captions = pack["content_pack"]["captions"]
+        self.assertEqual(len(set(captions.values())), 4)
+        for platform, report in pack["caption_lint"]["platforms"].items():
+            self.assertEqual(report["verdict"], "pass", platform)
+        for key in ("headlines", "video_hooks", "ctas"):
+            values = pack["variants"][key]
+            self.assertGreaterEqual(len(set(values)), 3, key)
+
+    def test_garbled_video_captions_repaired_to_goal_language(self):
+        editor = self.agents["video_editor"]
+        task = Task(id="video", title="Video", agent="video_editor",
+                    inputs={"goal": self.GOAL_AR})
+        scenes, mode = editor.write_scenes(self.bad_ctx(), task)
+        self.assertEqual(mode, "repaired_template")
+        self.assertIn("قهوة دارنا المختصة", scenes[0])
+        for scene in scenes:
+            self.assertTrue(any("\u0600" <= ch <= "\u06ff"
+                                for ch in scene), scene)
+            self.assertFalse(any("a" <= ch.lower() <= "z"
+                                 for ch in scene), scene)
+        self.assertNotIn("Bohemian", " ".join(scenes))
+
+    def test_video_caption_timing_covers_full_duration(self):
+        editor = self.agents["video_editor"]
+        if not editor.available():
+            self.skipTest("ffmpeg unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            result = editor.render_scene_video(Path(tmp), [
+                "قهوة دارنا المختصة", "بن عربي فاخر، تحميص طازج",
+                "عبوة 250 جرام توصل لباب بيتك",
+                "اطلب دلوقتي، 349 جنيه بس"])
+            self.assertTrue(result["available"], result.get("reason"))
+            self.assertEqual(result["duration_target_s"], 16.0)
+            self.assertEqual(
+                result["caption_timing"]["last_caption_end_s"], 16.0)
+            srt = Path(result["captions_path"]).read_text(
+                encoding="utf-8")
+            self.assertIn("00:00:12,000 --> 00:00:16,000", srt)
+            self.assertGreaterEqual(result["probe"]["duration_s"], 15.4)
+            self.assertLessEqual(result["probe"]["duration_s"], 16.6)
+
+    def test_meta_landing_copy_stripped_and_testimonial_sample(self):
+        hands = self.agents["hands"]
+        task = Task(id="build", title="Build", agent="hands",
+                    inputs={"goal": self.GOAL_AR, "title": self.GOAL_AR})
+        copy, mode = hands.write_copy(self.bad_ctx(), task)
+        self.assertEqual(mode, "model")
+        self.assertNotIn("headline", copy)
+        self.assertNotIn("benefits", copy)
+        with tempfile.TemporaryDirectory() as tmp:
+            scaffold = hands.scaffold_landing(
+                Path(tmp), self.GOAL_AR, copy={
+                    "headline": "ابن حزمة إطلاق بن عربي فاخر",
+                    "body": "خدمة البحث ونظام تصميم وصفحة هبوط",
+                    "benefits": ["خدمة البحث", "نظام تصميم",
+                                 "صفحة هبوط"]},
+                goal=self.GOAL_AR)
+            page = (Path(scaffold["path"]) / "index.html").read_text(
+                encoding="utf-8")
+        for leaked in ("حزمة إطلاق", "خدمة البحث", "نظام تصميم",
+                       "صفحة هبوط"):
+            self.assertNotIn(leaked, page)
+        self.assertIn("نموذج توضيحي", page)
+        self.assertIn('data-testimonial-source="sample"', page)
+        self.assertIn("Content-Security-Policy", page)
+        self.assertIn("X-Content-Type-Options", page)
+        self.assertIn('name="referrer"', page)
+        findings = check_landing_html(page)
+        self.assertFalse([f for f in findings if f["check"] in (
+            "meta_copy_leakage", "unlabelled_testimonial")], findings)
+
+    def test_reviewer_blocks_meta_and_unlabelled_testimonial(self):
+        page = ("<html lang=\"en\" dir=\"ltr\"><head><title>x</title>"
+                "<meta name=\"viewport\" content=\"width=device-width\">"
+                "</head><body>"
+                "<section data-section=\"hero\"><h1>Launch bundle</h1>"
+                "</section><section data-section=\"benefits\"></section>"
+                "<section data-section=\"how\"></section>"
+                "<section data-section=\"price\"></section>"
+                "<section data-section=\"testimonial\"><p>Best ever, "
+                "a real customer in Cairo.</p></section>"
+                "<section data-section=\"faq\"></section>"
+                "<section data-section=\"cta\"></section>"
+                "</body></html>")
+        checks = {f["check"] for f in blocking(check_landing_html(page))}
+        self.assertIn("meta_copy_leakage", checks)
+        self.assertIn("unlabelled_testimonial", checks)
+
+    def test_research_labels_dates_and_market_context_scope(self):
+        from team.research import classify_sources, clean_date
+        sources = classify_sources([
+            {"title": "Coffee collection", "url": "https://www.noon.com/egypt/coffee",
+             "text": "coffee prices", "date": "12 رمضان 1447 هـ"},
+            {"title": "Coffee", "url": "https://ar.wikipedia.org/wiki/coffee",
+             "text": "coffee history", "date": "2026-12-15T10:00:00Z"},
+            {"title": "Abu Auf coffee", "url": "https://abuauf.com/coffee",
+             "text": "specialty coffee beans", "date": ""},
+        ], self.GOAL_AR)
+        self.assertEqual([s["source_type"] for s in sources],
+                         ["marketplace", "reference", "competitor"])
+        self.assertEqual(sources[0]["date_display"], "")
+        self.assertEqual(sources[1]["date_display"], "2026-12-15")
+        self.assertEqual(clean_date("Wed, 15 Dec 2026 10:00:00 GMT"),
+                         "2026-12-15")
+        result = self.agents["researcher"].brief(
+            [self.GOAL_AR], sources, retrieved_for_question=True)
+        self.assertIn("market context only", result["brief"])
+        self.assertIn("do not prove claims", result["brief"])
+
+    def test_docs_grounding_not_applicable_for_product_launch(self):
+        from team.reel_features import docs_grounding
+        out = docs_grounding(
+            self.GOAL_AR,
+            {"landing/index.html": "<html><body>قهوة</body></html>"},
+            live=False)
+        self.assertFalse(out["applicable"])
+        self.assertEqual(out["status"], "not_applicable")
+        self.assertEqual(out["sources"], [])
+        self.assertNotIn("python", out["libraries"])
+        react = docs_grounding("Build a React app", {}, live=False)
+        self.assertTrue(react["applicable"])
+        self.assertEqual(react["sources"][0]["library"], "react")
+
+    def test_account_admin_numbers_reconcile(self):
+        admin = self.store.create_user(
+            "admin@example.com", "Admin", "hash", role="admin",
+            plan_code="platinum")
+        user = self.store.create_user(
+            "user@example.com", "User", "hash", role="user",
+            plan_code="silver")
+        for owner, tokens in ((admin, 100), (user, 50), (None, 999)):
+            run_id = self.store.create_run(
+                "seeded", 200000,
+                user_id=owner["id"] if owner else None)
+            self.store.ledger_add(run_id, "hands", "model", "mock",
+                                  tokens, 0, 0.0, "seed")
+            self.store.finish_run(run_id, "done", {})
+        usage_admin = self.store.usage_this_period(admin["id"])
+        usage_user = self.store.usage_this_period(user["id"])
+        overview = self.store.admin_overview()
+        self.assertEqual(overview["runs_this_month"],
+                         usage_admin["runs"] + usage_user["runs"])
+        self.assertEqual(overview["tokens_this_month"],
+                         usage_admin["tokens"] + usage_user["tokens"])
+        self.assertEqual(overview["system_runs_this_month"], 1)
+        self.assertEqual(overview["system_tokens_this_month"], 999)
+        self.assertEqual(overview["paid_users"], 2)
+        plans = {p["code"]: p for p in self.store.list_plans()}
+        self.assertEqual(
+            overview["revenue_estimate_egp"],
+            plans["platinum"]["price_egp"] + plans["silver"]["price_egp"])
+        self.assertIn("Estimate", overview["revenue_estimate_note"])
+
+    def test_run_status_needs_changes_when_reviewer_blocks(self):
+        import team.workflows as workflows
+        fake_summary = {
+            "done": 2, "total": 2, "failed": 0, "blocked": 0,
+            "tasks": [
+                {"id": "plan", "status": "done", "output": {}},
+                {"id": "review", "status": "done", "output": {
+                    "decision": "request_changes",
+                    "quality_gate": {
+                        "decision": "request_changes",
+                        "reason": "failing checks block approval: "
+                                  "caption_lint_not_fail",
+                        "failing_checks": ["caption_lint_not_fail"],
+                        "final_quality": {"score": 60, "max": 100}}}},
+            ],
+        }
+
+        class FakeOrchestrator:
+            def __init__(self, ctx, agents):
+                pass
+
+            def execute(self, tasks):
+                return fake_summary
+
+        with mock.patch.object(workflows, "Orchestrator",
+                               FakeOrchestrator):
+            result = run_goal(self.store, self.GOAL_AR,
+                              provider=TemplateProvider("test"))
+        self.assertEqual(result["status"], "needs_changes")
+        run = self.store.get_run(result["run_id"])
+        self.assertEqual(run["status"], "needs_changes")
+        self.assertEqual(
+            run["summary"]["quality_gate"]["failing_checks"],
+            ["caption_lint_not_fail"])
+
+    def test_security_scan_recognizes_headers(self):
+        from team.reel_features import security_scan
+        page = ("<meta http-equiv=\"Content-Security-Policy\" "
+                "content=\"default-src 'self'\">"
+                "<meta name=\"referrer\" "
+                "content=\"strict-origin-when-cross-origin\">"
+                "<meta http-equiv=\"X-Content-Type-Options\" "
+                "content=\"nosniff\"><h1>Hi</h1>")
+        out = security_scan({"landing/index.html": page})
+        self.assertFalse([f for f in out["findings"]
+                          if f["check"] == "security_headers_guidance"])
+        missing = security_scan({"landing/index.html": "<h1>Hi</h1>"})
+        guidance = [f for f in missing["findings"]
+                    if f["check"] == "security_headers_guidance"]
+        self.assertEqual(len(guidance), 1)
+        self.assertIn("Content-Security-Policy", guidance[0]["evidence"])
 
 
 if __name__ == "__main__":

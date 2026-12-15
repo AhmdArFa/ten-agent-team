@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import re
 
-from .content_studio import content_skills_template, lint_content_pack
-from .quality import NO_PLACEHOLDER_RULE, find_placeholders, sanitize_copy
+from .content_studio import (content_skills_template, lint_content_pack,
+                             repair_captions)
+from .quality import (NO_PLACEHOLDER_RULE, find_meta_copy,
+                      find_placeholders, sanitize_copy)
 
 # AI features layer: brand kit, content pack, marketing intelligence,
 # creative variants, quality score, next actions, localization.
@@ -308,7 +310,14 @@ def _localized(pack: dict, target: str) -> dict:
 
 
 def quality_score(checks: dict) -> dict:
-    """Rubric score in code. Each item is earned, never invented."""
+    """Rubric score in code. Each item is earned, never invented.
+
+    Blocking defects deduct from the earned total and cap the score
+    below 100, so a run with failing caption lint, a reviewer block,
+    duplicate variants, meta copy leakage, or video captions in the
+    wrong language can never present as a perfect score.
+    """
+    checks = checks or {}
     rubric = {
         "research_citations": 20,
         "landing_sections": 20,
@@ -317,14 +326,49 @@ def quality_score(checks: dict) -> dict:
         "specific_copy": 15,
         "brand_and_content": 15,
     }
+    deductions = {
+        "caption_lint_pass": 20,
+        "reviewer_approved": 20,
+        "variants_distinct": 10,
+        "meta_copy_free": 15,
+        "video_caption_language": 15,
+    }
     breakdown = {}
     total = 0
     for key, points in rubric.items():
         earned = points if checks.get(key) else 0
         breakdown[key] = {"earned": earned, "max": points}
         total += earned
-    return {"score": total, "max": sum(rubric.values()),
-            "breakdown": breakdown}
+    blocking_failures = []
+    deducted = 0
+    for key, points in deductions.items():
+        if key in checks and not checks.get(key):
+            blocking_failures.append(key)
+            deducted += points
+            breakdown[key] = {"earned": -points, "max": 0,
+                              "deduction": points}
+    score = max(0, total - deducted)
+    if blocking_failures:
+        score = min(score, 99)
+    return {"score": score, "max": sum(rubric.values()),
+            "breakdown": breakdown,
+            "blocking_failures": blocking_failures}
+
+
+def _distinct_variants(values: list, fallback: list,
+                       minimum: int = 3) -> list:
+    """Deduplicate variants and repair from template fallbacks."""
+    out = []
+    seen = set()
+    for value in list(values or []) + list(fallback or []):
+        text = sanitize_copy(str(value or "")).strip()
+        key = re.sub(r"\s+", " ", text.lower())
+        if text and key not in seen and not find_meta_copy(text):
+            seen.add(key)
+            out.append(text)
+        if len(out) >= minimum:
+            break
+    return out
 
 
 def build_ai_features(ctx, agent_name: str, goal: str, sources: list,
@@ -332,6 +376,9 @@ def build_ai_features(ctx, agent_name: str, goal: str, sources: list,
                       quality_checks: dict | None = None) -> dict:
     """Model written when connected, template pack otherwise."""
     pack = _template_pack(goal, sources, tokens, localize_to)
+    template_variants = {
+        key: list(pack["variants"].get(key) or [])
+        for key in ("headlines", "video_hooks", "ctas")}
     mode = "template"
     model_name = ""
     if ctx is not None:
@@ -414,12 +461,37 @@ def build_ai_features(ctx, agent_name: str, goal: str, sources: list,
                 if localize_to in ("ar", "en"):
                     pack["localized_content_pack"] = _localized(
                         pack, localize_to)
-    pack["caption_lint"] = lint_content_pack(
+    # Captions pass lint by construction: model copy that fails,
+    # duplicates another platform, or misses a platform is repaired
+    # deterministically, then linted again. The final verdict and
+    # repaired platforms stay in the pack for the reviewer.
+    captions, lint, repaired = repair_captions(
         pack["content_pack"]["captions"],
-        pack["content_pack"]["hashtags"])
+        pack["content_pack"]["hashtags"],
+        pack["product"], pack["brand_kit"]["tagline"],
+        _arabic(goal), coffee=_is_coffee(goal))
+    pack["content_pack"]["captions"] = captions
+    pack["caption_lint"] = lint
+    pack["caption_repairs"] = repaired
+    for key in ("headlines", "video_hooks", "ctas"):
+        pack["variants"][key] = _distinct_variants(
+            pack["variants"].get(key), template_variants[key])
     pack["mode"] = mode
     pack["model"] = model_name
-    pack["quality"] = quality_score(quality_checks or {})
+    checks = dict(quality_checks or {})
+    checks.setdefault("caption_lint_pass", lint["verdict"] == "pass")
+    checks.setdefault("variants_distinct", all(
+        len({re.sub(r"\s+", " ", str(v).lower())
+             for v in pack["variants"][key]}) >= 3
+        for key in ("headlines", "video_hooks", "ctas")))
+    consumer_text = " ".join(
+        list(captions.values()) + pack["variants"]["headlines"])
+    checks.setdefault("meta_copy_free",
+                      not find_meta_copy(consumer_text))
+    pack["quality"] = quality_score(checks)
+    pack["quality_checks"] = checks
+    if localize_to in ("ar", "en"):
+        pack["localized_content_pack"] = _localized(pack, localize_to)
     return pack
 
 

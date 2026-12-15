@@ -211,20 +211,24 @@ def docs_grounding(goal: str, code_texts: dict | None = None,
     the MCP layer, never a requirement.
     """
     code_texts = code_texts or {}
-    haystack = goal or ""
+    goal_libraries = detect_libraries(goal or "")
+    code_libraries = []
     for text in code_texts.values():
-        haystack += "\n" + (text or "")
-    libraries = detect_libraries(haystack)
-    if not libraries and code_texts:
-        # A built landing page still grounds in the web platform docs
-        # we ship with, so the card is never empty theatre.
-        libraries = ["python"]
+        for key in detect_libraries(text or ""):
+            if key not in code_libraries:
+                code_libraries.append(key)
+    libraries = goal_libraries + [
+        key for key in code_libraries if key not in goal_libraries]
+    # No fallback library. A coffee launch with no code library gets
+    # an honest not applicable card, never Python docs theatre.
     sources = []
     for key in libraries[:4]:
         entry = DOCS_REGISTRY[key]
         source = {"library": key, "label": entry["label"],
                   "url": entry["url"], "title": entry["label"] + " docs",
                   "origin": "builtin-docs-registry",
+                  "scope": ("goal_library" if key in goal_libraries
+                            else "generated_code_library"),
                   "fetched": False, "fetch_note": ""}
         if live:
             fetch = fetcher or fetch_official_docs
@@ -245,7 +249,15 @@ def docs_grounding(goal: str, code_texts: dict | None = None,
     warnings = []
     for name, text in code_texts.items():
         warnings.extend(scan_deprecated(text or "", name))
+    applicable = bool(libraries)
     return {
+        "applicable": applicable,
+        "status": "cited" if applicable else "not_applicable",
+        "note": ("" if applicable else
+                 "Not applicable for this goal: no code library or "
+                 "platform build was named in the goal or generated "
+                 "code, so no library docs are cited as product "
+                 "evidence."),
         "libraries": libraries,
         "sources": sources,
         "deprecated_warnings": warnings,
@@ -333,15 +345,26 @@ def security_scan(artifacts: dict) -> dict:
                     "fix": "Add CSRF tokens when wiring a backend.",
                     "source": name, "line": 0, "evidence": "<form",
                 })
-            findings.append({
-                "check": "security_headers_guidance", "severity": "low",
-                "message": "Serve the page with Content-Security-Policy, "
-                           "X-Content-Type-Options, and Referrer-Policy "
-                           "headers in production.",
-                "fix": "Add the headers at the hosting layer.",
-                "source": name, "line": 0,
-                "evidence": "static artifact, headers are host level",
-            })
+            lowered = body.lower()
+            missing_headers = []
+            if "content-security-policy" not in lowered:
+                missing_headers.append("Content-Security-Policy")
+            if "x-content-type-options" not in lowered:
+                missing_headers.append("X-Content-Type-Options")
+            if "referrer" not in lowered:
+                missing_headers.append("Referrer-Policy")
+            if missing_headers:
+                findings.append({
+                    "check": "security_headers_guidance",
+                    "severity": "low",
+                    "message": "Page is missing security header "
+                               "guidance for: "
+                               + ", ".join(missing_headers) + ".",
+                    "fix": "Add meta guidance in the page and the "
+                           "real headers at the hosting layer.",
+                    "source": name, "line": 0,
+                    "evidence": "missing: " + ", ".join(missing_headers),
+                })
     critical = [f for f in findings if f["severity"] == "critical"]
     return {
         "findings": findings,

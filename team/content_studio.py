@@ -135,6 +135,21 @@ EMOJI_RE = re.compile(
     "[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
 
 
+def _cta_hits(text: str) -> list:
+    lowered = (text or "").lower()
+    # تجربة contains جرب as a substring but is not an ask.
+    lowered = lowered.replace("تجربة", " ").replace("التجربة", " ")
+    hits = []
+    for word in CTA_WORDS:
+        if word.isascii():
+            found = re.search(rf"\b{re.escape(word)}\b", lowered)
+        else:
+            found = word in lowered
+        if found:
+            hits.append(word)
+    return hits
+
+
 def _finding(rule, status, evidence, fix):
     return {"rule": rule, "status": status,
             "evidence": evidence, "fix": fix}
@@ -167,7 +182,7 @@ def lint_caption(text: str, platform: str,
         f"{len(full)} of {rules['max_chars']} chars",
         f"Shorten the caption to {rules['max_chars']} chars or less."))
     fold = full[:rules["fold_chars"]].lower()
-    cta_hits = [word for word in CTA_WORDS if word in fold]
+    cta_hits = _cta_hits(fold)
     findings.append(_finding(
         "cta_before_fold", "pass" if cta_hits else "fail",
         f"CTA words before fold: {cta_hits or 'none'}",
@@ -197,7 +212,7 @@ def lint_caption(text: str, platform: str,
         "emoji_density", "pass" if density <= 2.0 else "review",
         f"{emoji_count} emoji, {density} per 100 chars",
         "Keep emoji density at 2 per 100 chars or less."))
-    asks = [word for word in CTA_WORDS if word in full.lower()]
+    asks = _cta_hits(full)
     findings.append(_finding(
         "one_clear_ask", "pass" if len(asks) == 1 else "review",
         f"ask words found: {asks or 'none'}",
@@ -221,6 +236,92 @@ def lint_content_pack(captions: dict, hashtags: list | None = None) -> dict:
                "review" if "review" in verdicts else "pass")
     return {"verdict": overall, "platforms": reports,
             "method": "measurable caption lint rules in code"}
+
+
+def repair_captions(captions: dict, hashtags: list, product: str,
+                    tagline: str, arabic: bool,
+                    coffee: bool = False) -> tuple:
+    """Repair captions by construction until lint passes.
+
+    Model captions that already pass and are distinct are kept.
+    Failing, missing, or duplicated platform captions are replaced
+    with distinct platform copy: hook first line, exactly one clear
+    ask before the fold, and hashtag counts inside platform rules.
+    Returns (captions, lint_report, repaired_platforms).
+    """
+    captions = dict(captions or {})
+    if arabic and coffee:
+        built = {
+            "instagram": f"{product} وصلت، اطلب دلوقتي.\n"
+                         f"{tagline}. عبوة 250 جرام بسعر 349 جنيه، "
+                         "والدفع عند الاستلام.",
+            "facebook": f"قهوتك الصباحية تستاهل طعم ثابت، اطلب "
+                        f"{product} النهاردة.\nتحميص طازج، عبوة 250 "
+                        "جرام بسعر 349 جنيه، وتوصيل داخل مصر والدفع "
+                        "عند الاستلام. #قهوة_مختصة #مصر",
+            "linkedin": f"إطلاق {product} في مصر، تابع رحلة بناء "
+                        "علامة قهوة مختصة بسعر واضح.\nعبوة 250 جرام "
+                        "بسعر 349 جنيه، تجربة طلب بسيطة ودفع عند "
+                        "الاستلام.",
+            "x": f"{product} وصلت، اطلب دلوقتي. 250 جرام بسعر 349 "
+                 "جنيه والدفع عند الاستلام. #قهوة_مختصة #مصر",
+        }
+    elif arabic:
+        built = {
+            "instagram": f"{product} وصل، اطلب دلوقتي.\n{tagline}. "
+                         "سعر واضح وتجربة بسيطة من أول مرة.",
+            "facebook": f"لو بتدور على جودة ثابتة، اطلب {product} "
+                        f"النهاردة.\n{tagline}. تفاصيل واضحة قبل ما "
+                        "تدفع. #جودة #مصر",
+            "linkedin": f"إطلاق {product}، تابع رحلة بناء منتج "
+                        f"بسعر واضح.\n{tagline}. تجربة بسيطة للعميل "
+                        "من أول خطوة.",
+            "x": f"{product} وصل، اطلب دلوقتي. {tagline}. "
+                 "#جودة #مصر",
+        }
+    elif coffee:
+        built = {
+            "instagram": f"{product} is here, order now.\n{tagline}. "
+                         "250g for EGP 349, cash on delivery.",
+            "facebook": f"If your morning cup matters, try {product} "
+                        "today.\nFresh roast, 250g for EGP 349, "
+                        "delivered across Egypt with cash on "
+                        "delivery. #specialtycoffee #egypt",
+            "linkedin": f"Launching {product} in Egypt, follow the "
+                        "build of a specialty coffee brand with a "
+                        "clear price.\n250g for EGP 349, simple "
+                        "ordering, cash on delivery.",
+            "x": f"{product} is here, order now. 250g for EGP 349, "
+                 "cash on delivery. #coffee #egypt",
+        }
+    else:
+        built = {
+            "instagram": f"{product} is here, order now.\n{tagline}. "
+                         "Clear price, simple first experience.",
+            "facebook": f"If consistent quality matters, try "
+                        f"{product} today.\n{tagline}. Clear details "
+                        "before you pay. #quality #egypt",
+            "linkedin": f"Launching {product}, follow the build of "
+                        f"a product with a clear price.\n{tagline}. "
+                        "A simple experience from the first step.",
+            "x": f"{product} is here, order now. {tagline}. "
+                 "#quality #egypt",
+        }
+    repaired = []
+    seen = {}
+    for platform in ("instagram", "facebook", "linkedin", "x"):
+        caption = str(captions.get(platform) or "").strip()
+        normalized = re.sub(r"\s+", " ", caption.lower())
+        report = lint_content_pack({platform: caption}, hashtags)
+        verdict = report["platforms"][platform]["verdict"]
+        if not caption or verdict != "pass" or normalized in seen:
+            captions[platform] = built[platform]
+            repaired.append(platform)
+            normalized = re.sub(
+                r"\s+", " ", built[platform].lower())
+        seen[normalized] = platform
+    final = lint_content_pack(captions, hashtags)
+    return captions, final, repaired
 
 
 def content_skills_template(goal: str, product: str, tagline: str,

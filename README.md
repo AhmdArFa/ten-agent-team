@@ -93,7 +93,11 @@ User panel: the chat, plus My account with the current plan, usage this
 month, remaining quota, run history, and a plan comparison with an
 upgrade request button. Admin panel at `/admin`: users with plan and
 usage, plan assignment, plan editing, runs and cost overview, revenue
-estimate from plan prices and active paid users (labelled an estimate),
+estimate from assigned paid plan prices, admin included in the paid
+plan count, labelled an estimate because no payment is collected yet.
+Account usage and admin headline totals use the same source: user
+owned runs created this month joined to their ledger rows. System
+runs and tokens are reported separately in the admin overview,
 model status, and system health.
 
 Default plans, prices in EGP per month, all editable by the admin:
@@ -110,6 +114,32 @@ locked feature, or a user over the monthly quota, gets a clear upgrade
 message in the interface language in the chat and no run starts. The token budget of a run
 is capped by the plan. Retention days are the plan policy value shown to
 the user; automatic deletion of old artifacts is not implemented yet.
+
+## Quality gate honesty
+
+A run whose reviewer requests changes finishes as `needs_changes`,
+never Done, and the chat summary shows the exact failing checks.
+The quality score deducts for failing caption lint, a reviewer
+block, duplicate creative variants, goal wording leaked into
+consumer copy, and video captions in the wrong language, so a
+blocking failure can never present as 100 of 100. Captions are
+repaired by construction per platform until lint passes: distinct
+copy, hook first line, one clear ask before the fold, and platform
+hashtag counts. Video scene captions must use the goal language and
+the exact product name; garbled transliteration is rejected and
+replaced with labelled clean captions covering the full video
+duration. Landing copy is stripped of launch bundle, research
+service, design system, and landing page wording, and the built in
+testimonial is labelled a sample unless the owner supplies a real
+one. Research sources are labelled competitor, marketplace,
+reference, or product evidence with relevance scores and clean
+Gregorian dates; generic market pages are stated as market context
+only, never product proof. Docs grounding cites library docs only
+when the goal or generated code names a library; a product launch
+with no code library gets an honest not applicable card. Generated
+landing pages carry Content-Security-Policy, Referrer-Policy, and
+X-Content-Type-Options meta guidance, and the server sends the real
+headers.
 
 ## The ten agents
 

@@ -235,17 +235,35 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
         deps=tail_deps, inputs={"budget_tokens": budget_tokens,
                                 "items": [], "query": goal}))
     summary = Orchestrator(ctx, agents).execute(tasks)
-    status = "done" if summary["failed"] == 0 and summary["blocked"] == 0 else "failed"
+    review_output = {}
+    for task_info in summary.get("tasks") or []:
+        if task_info.get("id") == "review":
+            review_output = task_info.get("output") or {}
+    quality_gate = review_output.get("quality_gate") or {}
+    if summary["failed"] or summary["blocked"]:
+        status = "failed"
+    elif review_output.get("decision") == "request_changes":
+        # Tasks finished, but the reviewer blocked approval. The run
+        # must say needs changes, never Done.
+        status = "needs_changes"
+    else:
+        status = "done"
     if ctx.cancel_event.is_set():
         status = "cancelled"
+    summary["quality_gate"] = quality_gate
+    summary["review_decision"] = review_output.get("decision", "")
     result = {"run_id": run_id, "status": status, "summary": summary,
+              "quality_gate": quality_gate,
               "routing": routing, "pipeline": pipeline, "model": model,
               "ledger": store.ledger_totals(run_id),
               "artifacts": store.list_artifacts(run_id)}
     store.finish_run(run_id, status,
                      {"done": summary["done"], "total": summary["total"],
                       "agents": routing["agents"], "model": model,
-                      "pipeline": pipeline})
+                      "pipeline": pipeline,
+                      "quality_gate": quality_gate,
+                      "review_decision": review_output.get(
+                          "decision", "")})
     return result
 
 
@@ -462,6 +480,19 @@ def run_acceptance(store, budget_tokens: int = 200000, provider=None,
     _pack = _build_pack(ctx, "hands", goal, sources,
                         design_out.get("tokens"))
     _lint_bad = lint_caption("#coffee #egypt buy now " + "x" * 300, "x")
+    from .ai_features import quality_score as _quality_score
+    _quality_blocked = _quality_score({
+        "research_citations": True, "landing_sections": True,
+        "no_placeholders": True, "video_scenes": True,
+        "specific_copy": True, "brand_and_content": True,
+        "caption_lint_pass": False, "reviewer_approved": False})
+    _landing_html = ""
+    _scaffold_path = hands_out["scaffold"].get("path")
+    if _scaffold_path:
+        from pathlib import Path as _Path
+        _page = _Path(_scaffold_path) / "index.html"
+        if _page.exists():
+            _landing_html = _page.read_text(encoding="utf-8")
     _reference = {"available": False, "status": "unavailable"}
     _video_path = (video_out.get("job") or {}).get("output_path")
     if _video_path:
@@ -508,8 +539,10 @@ def run_acceptance(store, budget_tokens: int = 200000, provider=None,
             repaired_review["decision"] == "pass",
         "blind_recheck_passes_before_build":
             recheck_out["decision"] == "pass",
-        "docs_grounding_cited": bool(
-            (hands_out.get("docs_grounding") or {}).get("sources")),
+        "docs_grounding_honest": bool(
+            (hands_out.get("docs_grounding") or {}).get("sources")
+            or (hands_out.get("docs_grounding") or {}).get(
+                "status") == "not_applicable"),
         "component_kit_composed": bool(
             "testimonial" in hands_out["scaffold"]["sections"]
             and hands_out["scaffold"].get("components_used")),
@@ -535,6 +568,25 @@ def run_acceptance(store, budget_tokens: int = 200000, provider=None,
         "reference_analysis_local": bool(
             _reference.get("available")
             or _reference.get("status") == "unavailable"),
+        "caption_lint_passes_by_construction": (
+            (_pack.get("caption_lint") or {}).get("verdict") == "pass"),
+        "variants_truly_distinct": all(
+            len({str(v).lower() for v in _pack["variants"][key]}) >= 3
+            for key in ("headlines", "video_hooks", "ctas")),
+        "quality_never_100_with_blocking_failure": (
+            _quality_blocked["score"] < 100
+            and "caption_lint_pass" in _quality_blocked[
+                "blocking_failures"]),
+        "research_sources_labelled": all(
+            s.get("source_type") for s in research_out.get(
+                "sources") or []),
+        "testimonial_labelled_sample": (
+            hands_out["scaffold"]["copy"].get(
+                "testimonial_source") == "sample"),
+        "landing_security_headers": all(
+            marker in _landing_html for marker in (
+                "Content-Security-Policy",
+                "X-Content-Type-Options", "referrer")),
     }
     passed = all(checks.values())
     status = "done" if passed else "failed"

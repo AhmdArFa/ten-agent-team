@@ -134,6 +134,15 @@ def make_handler(app: App):
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy",
+                             "strict-origin-when-cross-origin")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self'; "
+                "style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:; media-src 'self' blob:; "
+                "frame-src 'self'; connect-src 'self'; "
+                "base-uri 'self'; form-action 'self'")
             if disposition:
                 self.send_header("Content-Disposition", disposition)
             if cookie:
@@ -263,9 +272,10 @@ def make_handler(app: App):
                     "remaining_runs": None if quota < 0
                     else max(0, quota - usage["runs"]),
                     "plans": store.list_plans(),
-                    "history": store.list_runs(20, user_id=user["id"])
-                    if user["role"] != "admin"
-                    else store.list_runs(20),
+                    # Account history is always the signed in user,
+                    # so it reconciles with account usage even for
+                    # admin. Admin overview shows all recent runs.
+                    "history": store.list_runs(20, user_id=user["id"]),
                 })
             elif path == "/api/agents":
                 self._json(200, [a.contract.to_dict()
@@ -360,7 +370,9 @@ def make_handler(app: App):
                         self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
                     self.wfile.flush()
                     run = app.store.get_run(run_id)
-                    if run and run["status"] in ("done", "failed", "cancelled"):
+                    if run and run["status"] in (
+                            "done", "failed", "cancelled",
+                            "needs_changes"):
                         break
                     time.sleep(0.4)
             except (BrokenPipeError, ConnectionResetError):
