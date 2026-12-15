@@ -27,7 +27,13 @@ class Store:
     """SQLite state plus on-disk versioned artifacts with provenance."""
 
     def __init__(self, root: str | Path):
-        self.root = Path(root)
+        # Resolve to an absolute path. The server default data dir is the
+        # relative "data", and sandbox subprocesses run with cwd set to a
+        # workdir under this root. Relative paths passed to those
+        # subprocesses would then resolve against the workdir instead of
+        # the server directory and point at nested paths that do not exist
+        # (this broke the ffmpeg video export on Windows).
+        self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.artifacts_dir = self.root / "artifacts"
         self.sandbox_dir = self.root / "sandbox"

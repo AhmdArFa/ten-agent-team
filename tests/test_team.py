@@ -412,10 +412,84 @@ class TestServer(TeamTestCase):
             self.assertIn("text/html", headers.get("Content-Type", ""))
             self.assertIn(b"<h1>", body)
             _, _, body = get("/")
-            self.assertIn('id="output"', body.decode("utf-8"))
+            page = body.decode("utf-8")
+            self.assertIn('id="output"', page)
+            # Chat first UI: conversation, composer, voice button, and
+            # technical detail collapsed by default.
+            self.assertIn('id="chat"', page)
+            self.assertIn('id="composer"', page)
+            self.assertIn('id="voice-btn"', page)
+            self.assertIn('id="send-btn"', page)
+            self.assertIn('<details id="tech-details"', page)
+            self.assertNotIn('<details id="tech-details" open', page)
+            _, _, body = get("/app.js")
+            script = body.decode("utf-8")
+            self.assertIn("SpeechRecognition", script)
+            self.assertIn("ar-EG", script)
+            self.assertIn("result-card", script)
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_relative_data_dir_video_export(self):
+        # Regression: the server default data dir is the relative "data".
+        # Sandbox subprocesses run with cwd inside that tree, so relative
+        # output paths used to resolve against the workdir and ffmpeg
+        # wrote to a nested path that does not exist. The run still
+        # reported done with no playable video.
+        import os
+        import time
+        old_cwd = os.getcwd()
+        os.chdir(self.tmp)
+        server = serve("127.0.0.1", 0, "data")
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            goal = ("ابن حزمة إطلاق صغيرة لمنتج تجريبي: صفحة هبوط، "
+                    "فيديو عمودي بترجمة، سكربت مشهد ثلاثي الأبعاد")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/runs",
+                data=json.dumps({"goal": goal}).encode("utf-8"),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=15) as r:
+                started = json.loads(r.read().decode("utf-8"))
+            deadline = time.time() + 90
+            final = None
+            while time.time() < deadline:
+                with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/api/runs/"
+                        f"{started['run_id']}", timeout=15) as r:
+                    data = json.loads(r.read().decode("utf-8"))
+                if data["run"]["status"] in ("done", "failed", "cancelled"):
+                    final = data
+                    break
+                time.sleep(0.3)
+            self.assertIsNotNone(final, "goal run did not finish")
+            self.assertEqual(final["run"]["status"], "done", final["tasks"])
+            names = {a["name"] for a in final["artifacts"]}
+            job_art = next(a for a in final["artifacts"]
+                           if a["name"] == "video_job.json")
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}{job_art['view_url']}",
+                    timeout=15) as r:
+                job = json.loads(r.read().decode("utf-8"))
+            if shutil.which("ffmpeg"):
+                self.assertIn("teaser_vertical.mp4", names)
+                self.assertTrue(job["available"], job)
+                self.assertEqual(job["status"], "done")
+            else:
+                self.assertFalse(job["available"])
+                self.assertEqual(job["status"], "unavailable")
+                self.assertIn("ffmpeg", job["reason"])
+            # Stored paths must be absolute so subprocesses and the
+            # artifact endpoints agree on where files live.
+            for art in final["artifacts"]:
+                self.assertTrue(Path(art["path"]).is_absolute(), art["path"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            os.chdir(old_cwd)
 
 
 if __name__ == "__main__":

@@ -165,7 +165,9 @@ class VideoEditor(BaseAgent):
 
     def make_test_clip(self, workdir: Path, seconds: int = 3) -> dict:
         if not self.available():
-            return {"available": False, "reason": "ffmpeg not found on this machine"}
+            return {"available": False, "status": "unavailable",
+                    "reason": "ffmpeg not found on this machine"}
+        workdir = Path(workdir).resolve()
         out = workdir / "source_clip.mp4"
         result = run_sandboxed(
             ["ffmpeg", "-y", "-f", "lavfi",
@@ -173,14 +175,24 @@ class VideoEditor(BaseAgent):
              "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
              "-shortest", "-pix_fmt", "yuv420p", str(out)],
             workdir, timeout_s=60)
-        return {"available": result["returncode"] == 0, "path": str(out),
-                "job": result}
+        ok = result["returncode"] == 0 and out.exists()
+        clip = {"available": ok,
+                "status": "done" if ok else "failed",
+                "path": str(out), "job": result}
+        if not ok:
+            clip["reason"] = (
+                f"ffmpeg test clip failed with return code "
+                f"{result['returncode']}")
+            clip["stderr_tail"] = (result.get("stderr") or "")[-1500:]
+        return clip
 
     def export_vertical(self, workdir: Path, input_path: str,
                         captions: list, seconds: int = 3) -> dict:
         if not self.available():
             return {"available": False, "status": "unavailable",
                     "reason": "ffmpeg not found on this machine. No output was faked."}
+        workdir = Path(workdir).resolve()
+        input_path = str(Path(input_path).resolve())
         out = workdir / "teaser_vertical.mp4"
         cmd = ["ffmpeg", "-y", "-i", str(input_path), "-t", str(seconds),
                "-vf", "scale=720:1280:force_original_aspect_ratio=increase,"
@@ -197,12 +209,19 @@ class VideoEditor(BaseAgent):
                       cap, ""]
         srt.write_text("\n".join(lines), encoding="utf-8")
         probe = self.probe(out) if job["returncode"] == 0 else {"available": False}
-        return {
-            "available": job["returncode"] == 0,
-            "status": "done" if job["returncode"] == 0 else "failed",
+        ok = job["returncode"] == 0 and out.exists()
+        result = {
+            "available": ok,
+            "status": "done" if ok else "failed",
             "output_path": str(out), "captions_path": str(srt),
             "command": cmd, "job": job, "probe": probe,
         }
+        if not ok:
+            result["reason"] = (
+                f"ffmpeg vertical export failed with return code "
+                f"{job['returncode']}")
+            result["stderr_tail"] = (job.get("stderr") or "")[-1500:]
+        return result
 
     def run(self, ctx, task: Task) -> dict:
         self.use_tool("ffmpeg")
@@ -214,9 +233,16 @@ class VideoEditor(BaseAgent):
                 self.use_tool("artifact_write")
                 art = ctx.artifact(self.contract.name, "video_job.json", clip,
                                    {"tools": ["ffmpeg"]})
+                # ffmpeg missing is an honest unavailable state. ffmpeg
+                # present but failing is a real failure and must not pass
+                # as success.
+                unavailable = clip.get("status") == "unavailable"
                 return {"job": clip, "video_artifact": art["id"],
-                        "acceptance_passed": True,
-                        "note": "ffmpeg unavailable, reported honestly"}
+                        "acceptance_passed": unavailable,
+                        "acceptance_detail": clip.get("reason", ""),
+                        "note": "ffmpeg unavailable, reported honestly"
+                        if unavailable else
+                        "ffmpeg present but the test clip job failed"}
             input_path = clip["path"]
         result = self.export_vertical(
             workdir, input_path,
@@ -232,11 +258,15 @@ class VideoEditor(BaseAgent):
             ctx.artifact(self.contract.name, "teaser_vertical.srt",
                          Path(result["captions_path"]).read_text(encoding="utf-8"),
                          {"inputs": ["video_job.json"]})
-        ok = (not result.get("available")) or (
-            result["probe"].get("width") == 720
-            and result["probe"].get("height") == 1280)
+        if result.get("available"):
+            ok = (result["probe"].get("width") == 720
+                  and result["probe"].get("height") == 1280)
+        else:
+            # Only a genuinely missing ffmpeg passes as unavailable.
+            ok = result.get("status") == "unavailable"
         return {"job": result, "video_artifact": art["id"],
-                "acceptance_passed": bool(ok)}
+                "acceptance_passed": bool(ok),
+                "acceptance_detail": result.get("reason", "")}
 
 
 class Artist3D(BaseAgent):
@@ -325,8 +355,10 @@ print("RENDER_DONE preview.png")
             return {"available": False, "status": "unavailable",
                     "reason": "Blender is not installed on this machine. "
                               "Script and manifest are ready. No preview was faked."}
+        workdir = Path(workdir).resolve()
         job = run_sandboxed(
-            [blender, "--background", "--python", str(script_path)],
+            [blender, "--background", "--python",
+             str(Path(script_path).resolve())],
             workdir, timeout_s=300)
         preview = workdir / "preview.png"
         return {"available": job["returncode"] == 0 and preview.exists(),
@@ -375,7 +407,7 @@ class Hands(BaseAgent):
     MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
 
     def scaffold_landing(self, workdir: Path, title: str, accent: str = "#0e7c7b") -> dict:
-        site = workdir / "landing"
+        site = Path(workdir).resolve() / "landing"
         site.mkdir(parents=True, exist_ok=True)
         safe_title = re.sub(r"[<>]", "", title)[:120]
         (site / "index.html").write_text(f"""<!DOCTYPE html>

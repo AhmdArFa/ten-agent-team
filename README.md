@@ -3,8 +3,8 @@
 A standalone multi agent system. You give one goal, and a team of ten
 specialized agents plans it, researches it, designs it, builds it, reviews
 it, runs tools for it, controls cost and context, supervises parallel work,
-and lets you control everything from a web control room in Arabic (RTL) and
-English.
+and lets you talk to the team from a simple chat page in Arabic (RTL) and
+English, by typing or by voice.
 
 Built with Python 3.12 standard library only, plus vanilla HTML, CSS, and
 JavaScript. No pip installs. No build step. One command to run.
@@ -26,8 +26,9 @@ On Windows PowerShell, use `py run.py` instead of `python3 run.py` if
 `python3` is not on your PATH. To update an existing clone: stop the
 server with Ctrl+C, run `git pull`, then start it again.
 
-Open http://127.0.0.1:8765 in your browser. The control room starts in
-Arabic with full RTL, and one button switches it to English.
+Open http://127.0.0.1:8765 in your browser. The chat starts in Arabic
+with full RTL, and one button switches it to English. Type your goal or
+press the speak button, send, and the result cards come back in the chat.
 
 Run the full acceptance scenario from the command line:
 
@@ -112,19 +113,30 @@ and recorded in the run log with the agents selected. It is a routing
 heuristic, not a model decision, so wording matters: name the outputs
 you want in the goal.
 
-## Output section
+## Chat interface and result cards
 
-When a run produces artifacts, the control room shows an Output section
-at the top of the run: a summary line of tasks done and agents that ran,
-the local output folder path for the run, and every artifact with its
-producing agent, size, and Open and Download buttons. Text artifacts
-(spec, DESIGN.md, research brief, review record, ledger report, 3D scene
-script and manifest, supervisor and remote reports) preview inline in
-the page. A landing page artifact previews in an embedded frame, and a
-video artifact plays in an embedded player when one exists. The same
-data is available through the API: run detail carries an `output` object
-with the folder, per artifact summary, view and download URLs, and the
-agents that ran.
+The main screen is a chat, Arabic RTL by default with an English toggle.
+Type a goal in the chat input, or press the speak button and say it: voice
+input uses the Web Speech API with Arabic (ar-EG) recognition by default
+and English when the interface is in English. Browsers without speech
+recognition show a clear message and typing keeps working. Sending starts
+the run. While the team works, the chat shows simple progress in plain
+language, naming the current stage, not raw logs. Pending approvals
+surface in the chat with approve and reject buttons.
+
+When the run finishes, the result comes back in the chat as cards grouped
+by kind: a summary card with the local output folder path, a video player
+card (or the honest reason no video was produced, with the ffmpeg error
+tail), a landing page preview card, design, research, plan, 3D scene,
+review, and cost cards written in plain language, and a files card with
+Open and Download for every artifact. Raw JSON is not the main view.
+
+Everything technical (agent grid, task list, approvals internals, cost
+JSON, live log, token budget, acceptance test button, pause, resume,
+cancel) lives in a collapsed technical details section at the bottom,
+closed by default. The same data is available through the API: run detail
+carries an `output` object with the folder, per artifact summary, view
+and download URLs, and the agents that ran.
 
 ## Architecture
 
@@ -254,8 +266,10 @@ script and honest render state, the ffmpeg vertical export with probe
 verification, supervisor isolation, retry, diffs and merge gate, the
 generic goal run, Arabic goal routing to all ten agents, research only
 routing that skips maker agents, artifact view and download endpoints
-with non-empty output content, the full acceptance scenario, and the
-HTTP API and UI.
+with non-empty output content, a regression test that runs a goal through
+the server with a relative data directory and asserts a real playable
+video artifact when ffmpeg is present, the full acceptance scenario, and
+the HTTP API and chat UI markers.
 
 ## Acceptance scenario
 

@@ -23,7 +23,9 @@ def scrubbed_env() -> dict:
 
 def run_sandboxed(cmd: list, cwd: str | Path, timeout_s: float = 60.0) -> dict:
     """Run a command in a sandbox directory with scrubbed env and timeout."""
-    cwd = Path(cwd)
+    # Absolute cwd, so relative path arguments can never be resolved
+    # against a moving target. Callers should still pass absolute paths.
+    cwd = Path(cwd).resolve()
     cwd.mkdir(parents=True, exist_ok=True)
     started = time.time()
     try:

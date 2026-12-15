@@ -10,44 +10,44 @@
 <header>
   <div class="brand"><span class="dot" aria-hidden="true"></span>
     <div><h1 id="t-title">فريق الوكلاء العشرة</h1>
-    <p id="t-subtitle">غرفة تحكم واحدة لهدف واحد وفريق كامل</p></div>
+    <p id="t-subtitle">قولنا عايز إيه، والفريق يشتغل ويرجعلك بالنتيجة هنا</p></div>
   </div>
   <button id="lang-btn" type="button">English</button>
 </header>
 
 <main>
-  <section class="card" aria-labelledby="goal-h">
-    <h2 id="goal-h">هدف جديد</h2>
-    <label for="goal" id="t-goal-label">اكتب الهدف</label>
-    <textarea id="goal" rows="3" placeholder="مثال: جهز حزمة إطلاق منتج تجريبي"></textarea>
-    <label for="budget" id="t-budget-label">ميزانية التوكن</label>
-    <input id="budget" type="number" value="200000" min="1000">
-    <div class="row">
-      <button id="start-btn" class="primary" type="button">ابدأ الهدف</button>
-      <button id="acceptance-btn" type="button">شغل اختبار القبول الكامل</button>
-    </div>
+  <section class="card chat-card" aria-labelledby="chat-h">
+    <h2 id="chat-h" class="visually-hidden">المحادثة</h2>
+    <div id="chat" class="chat" aria-live="polite"></div>
+    <div id="output"></div>
+    <form id="composer" class="composer">
+      <label for="goal" id="t-goal-label" class="visually-hidden">اكتب الهدف</label>
+      <textarea id="goal" rows="2"
+        placeholder="اكتب هدفك هنا، مثال: جهز حزمة إطلاق منتج تجريبي بصفحة هبوط وفيديو"></textarea>
+      <button id="voice-btn" type="button">اتكلم</button>
+      <button id="send-btn" class="primary" type="submit">ابعت</button>
+    </form>
     <p id="status" role="status"></p>
   </section>
 
-  <section class="card" aria-labelledby="agents-h">
-    <h2 id="agents-h">الوكلاء</h2>
+  <details id="tech-details" class="card tech">
+    <summary id="t-tech">تفاصيل تقنية</summary>
+    <div class="row">
+      <label for="budget" id="t-budget-label">ميزانية التوكن</label>
+      <input id="budget" type="number" value="200000" min="1000">
+      <button id="acceptance-btn" type="button">شغل اختبار القبول الكامل</button>
+    </div>
+    <h3 id="agents-h">الوكلاء</h3>
     <div id="agents" class="grid"></div>
-  </section>
-
-  <section class="card" aria-labelledby="run-h">
     <div class="row spread">
-      <h2 id="run-h">التشغيل الحالي</h2>
-      <div class="row">
+      <h3 id="run-h">التشغيل الحالي</h3>
+      <div class="row tight">
         <button id="pause-btn" type="button" disabled>إيقاف مؤقت</button>
         <button id="resume-btn" type="button" disabled>استئناف</button>
         <button id="cancel-btn" class="danger" type="button" disabled>إلغاء</button>
       </div>
     </div>
     <p id="run-meta" class="muted">لا يوجد تشغيل بعد.</p>
-    <h3 id="t-output">النتيجة</h3>
-    <div id="output">
-      <p class="muted" id="output-empty">لسه مفيش نتيجة. شغل هدف وهتظهر النتيجة هنا.</p>
-    </div>
     <h3 id="t-tasks">المهام</h3>
     <ul id="tasks" class="list"></ul>
     <h3 id="t-approvals">الموافقات</h3>
@@ -58,7 +58,7 @@
     <pre id="ledger" class="box"></pre>
     <h3 id="t-events">السجل المباشر</h3>
     <pre id="events" class="box" aria-live="polite"></pre>
-  </section>
+  </details>
 </main>
 
 <script src="app.js"></script>
