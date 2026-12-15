@@ -59,7 +59,7 @@ implementation here is original. No code was copied from those projects.
 | # | Agent | Arabic | What it does |
 |---|-------|--------|--------------|
 | 1 | Designer | المصمم | Creates DESIGN.md design systems, design tokens in JSON and CSS variables, component specifications, and screenshot critiques against the tokens. |
-| 2 | Video Editor | المونتير | Real ffmpeg jobs: probe, trim, vertical resize and crop, captions as sidecar subtitles, export presets. Reports unavailable honestly if ffmpeg is missing. |
+| 2 | Video Editor | المونتير | Real ffmpeg jobs: probe, trim, vertical resize and crop, captions burned into the video when the ffmpeg subtitles filter is available (sidecar .srt kept too, honest fallback otherwise), export presets. Reports unavailable honestly if ffmpeg is missing. |
 | 3 | 3D Artist | فنان 3D | Turns a brief into a Blender Python scene script and an asset manifest, then renders through a Blender adapter when Blender is installed. Reports unavailable honestly otherwise. |
 | 4 | Researcher | الباحث | Cited research briefs. Every claim carries a source, date, and citation. Abstains when evidence is missing and flags unsupported claims. |
 | 5 | Project Manager | مدير المشروع | Intake questions, specification, task graph with dependencies and acceptance criteria, and a retrospective at the end of a run. |
@@ -312,8 +312,11 @@ product and verifies, with checks printed as JSON:
   adapter with allowlisted fetching is on the roadmap, not in this version.
 - The Supervisor isolates workers in directories. Git worktree isolation
   and cross machine workers are roadmap items.
-- Video captions are sidecar subtitles. Burned in captions, silence
-  removal, and audio normalization are roadmap items.
+- Video captions are burned into the export when the ffmpeg subtitles
+  filter and a suitable font are available, with the sidecar .srt kept
+  as its own artifact. If burning is not supported on the machine, the
+  job reports sidecar only with the reason instead of faking it. Silence
+  removal and audio normalization are roadmap items.
 - Blender rendering needs Blender installed. Without it you get the scene
   script and manifest plus an honest unavailable report.
 - State lives in one SQLite database. That is right for a local first
@@ -325,7 +328,7 @@ product and verifies, with checks printed as JSON:
 2. Live research adapter with allowlisted fetching, caching, and robots
    respect.
 3. Git worktree isolation for Supervisor workers and diff review in the UI.
-4. Burned in captions, silence removal, and more export presets.
+4. Silence removal, audio normalization, and more export presets.
 5. Agent evaluation suite with scored golden cases in Arabic and English.
 6. Optional adapters for external tools, each behind license and security
    review, with the system still running without any of them.

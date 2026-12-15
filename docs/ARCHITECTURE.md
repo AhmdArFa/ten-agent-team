@@ -59,5 +59,8 @@ run finishes with a status, a summary, and a package manifest.
   first. The store interface is the seam for a future swap.
 - Directory isolation over git worktrees for Supervisor version one:
   simpler and testable everywhere. Worktrees are a roadmap item.
-- Sidecar captions over burned in captions for version one: no font or
-  libass dependency, still verifiable.
+- Captions are burned in through the ffmpeg subtitles filter when it is
+  available, using a bare subtitle filename inside the sandbox workdir
+  so Windows paths need no filtergraph escaping. The sidecar .srt is
+  always kept, and an unsupported machine reports sidecar only with the
+  reason in the job record.

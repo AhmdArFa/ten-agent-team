@@ -202,6 +202,50 @@ class TestMakerAgents(TeamTestCase):
             approval_id=appr["id"], payload=payload)
         self.assertEqual(result["returncode"], 0)
 
+    def test_landing_contrast_rtl_and_wrapping_heading(self):
+        def luminance(hex_color):
+            channels = [int(hex_color[i:i + 2], 16) / 255
+                        for i in (1, 3, 5)]
+            linear = [c / 12.92 if c <= 0.04045
+                      else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+            return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+        def contrast(fg, bg):
+            hi, lo = sorted((luminance(fg), luminance(bg)), reverse=True)
+            return (hi + 0.05) / (lo + 0.05)
+
+        designer = self.agents["designer"]
+        tokens = designer.tokens("حزمة إطلاق")
+        hands = self.agents["hands"]
+        ctx = self.ctx()
+        workdir = self.store.sandbox_path(ctx.run_id, "landing-contrast")
+        title = "ابن حزمة إطلاق صغيرة لمنتج تجريبي مع صفحة هبوط وفيديو عمودي بترجمة"
+        scaffold = hands.scaffold_landing(workdir, title, tokens=tokens)
+        self.assertTrue(scaffold["tests_passed"])
+        self.assertEqual(scaffold["lang"], "ar")
+        self.assertEqual(scaffold["dir"], "rtl")
+        colors = scaffold["colors"]
+        self.assertEqual(colors["canvas"], tokens["color"]["canvas"])
+        self.assertEqual(colors["text"], tokens["color"]["text"])
+        # WCAG AA for body text on both backgrounds it sits on.
+        self.assertGreaterEqual(contrast(colors["text"], colors["canvas"]), 4.5)
+        self.assertGreaterEqual(contrast(colors["text"], colors["surface"]), 4.5)
+        self.assertGreaterEqual(contrast(colors["muted"], colors["surface"]), 4.5)
+        self.assertGreaterEqual(
+            contrast(colors["on_accent"], colors["accent"]), 4.5)
+        site = Path(scaffold["path"])
+        html_text = (site / "index.html").read_text(encoding="utf-8")
+        css = (site / "style.css").read_text(encoding="utf-8")
+        # Inline styles so the standalone preview is readable, full
+        # heading present and wrapping, no truncation.
+        self.assertIn(f"background: {colors['canvas']}", html_text)
+        self.assertIn(f"color: {colors['text']}", html_text)
+        self.assertIn(f"<h1>{title}</h1>", html_text)
+        self.assertIn('lang="ar" dir="rtl"', html_text)
+        self.assertIn("overflow-wrap: break-word", css)
+        self.assertNotIn("text-overflow: ellipsis", css)
+        self.assertNotIn("white-space: nowrap", css)
+
     def test_artist_script_manifest_and_honest_render(self):
         artist = self.agents["artist_3d"]
         script = artist.scene_script("bottle on pedestal")
@@ -220,7 +264,7 @@ class TestMakerAgents(TeamTestCase):
         ctx = self.ctx()
         editor = self.agents["video_editor"]
         task = Task(id="video", title="Video", agent="video_editor",
-                    inputs={"captions": ["Hello", "Team"]})
+                    inputs={"captions": ["حزمة إطلاق", "Ten agents. One goal."]})
         out = editor.run(ctx, task)
         self.assertTrue(out["acceptance_passed"])
         if shutil.which("ffmpeg"):
@@ -228,8 +272,17 @@ class TestMakerAgents(TeamTestCase):
             self.assertEqual(out["job"]["probe"]["width"], 720)
             self.assertEqual(out["job"]["probe"]["height"], 1280)
             self.assertTrue(Path(out["job"]["captions_path"]).exists())
+            self.assertTrue(Path(out["job"]["output_path"]).exists())
+            if editor.subtitles_filter_available():
+                self.assertTrue(out["job"]["captions_burned"])
+                self.assertEqual(out["job"]["captions_mode"], "burned")
+            else:
+                self.assertFalse(out["job"]["captions_burned"])
+                self.assertEqual(out["job"]["captions_mode"], "sidecar")
+                self.assertIn("captions_note", out["job"])
         else:
             self.assertFalse(out["job"]["available"])
+            self.assertFalse(out["job"]["captions_burned"])
 
 
 class TestSupervisor(TeamTestCase):

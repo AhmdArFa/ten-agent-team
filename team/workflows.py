@@ -112,7 +112,7 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
     ]
     maker_ids = []
     if "hands" in routed:
-        hands_inputs = {"title": constraints.get("title", goal[:80]),
+        hands_inputs = {"title": constraints.get("title", goal),
                         "brief": goal}
         if constraints.get("openapi"):
             hands_inputs["openapi"] = constraints["openapi"]

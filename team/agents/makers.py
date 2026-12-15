@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import json
 import re
 import shutil
@@ -186,19 +187,29 @@ class VideoEditor(BaseAgent):
             clip["stderr_tail"] = (result.get("stderr") or "")[-1500:]
         return clip
 
+    def subtitles_filter_available(self) -> bool:
+        if not self.available():
+            return False
+        # Ask about the one filter directly: the full filter list is
+        # long enough that captured output gets truncated before the
+        # subtitles entry appears.
+        result = run_sandboxed(
+            ["ffmpeg", "-hide_banner", "-h", "filter=subtitles"],
+            Path.cwd(), timeout_s=30)
+        return (result["returncode"] == 0
+                and "Filter subtitles" in (result.get("stdout") or ""))
+
     def export_vertical(self, workdir: Path, input_path: str,
                         captions: list, seconds: int = 3) -> dict:
         if not self.available():
             return {"available": False, "status": "unavailable",
+                    "captions_burned": False, "captions_mode": "none",
                     "reason": "ffmpeg not found on this machine. No output was faked."}
         workdir = Path(workdir).resolve()
         input_path = str(Path(input_path).resolve())
         out = workdir / "teaser_vertical.mp4"
-        cmd = ["ffmpeg", "-y", "-i", str(input_path), "-t", str(seconds),
-               "-vf", "scale=720:1280:force_original_aspect_ratio=increase,"
-                      "crop=720:1280",
-               "-c:a", "aac", "-pix_fmt", "yuv420p", str(out)]
-        job = run_sandboxed(cmd, workdir, timeout_s=120)
+        # Write the sidecar first so it can be burned in and also kept as
+        # its own artifact.
         srt = workdir / "teaser_vertical.srt"
         lines = []
         step = max(1, seconds // max(1, len(captions or [""])))
@@ -208,14 +219,62 @@ class VideoEditor(BaseAgent):
                       f"00:00:{start:02d},000 --> 00:00:{end:02d},000",
                       cap, ""]
         srt.write_text("\n".join(lines), encoding="utf-8")
+
+        base_vf = ("scale=720:1280:force_original_aspect_ratio=increase,"
+                   "crop=720:1280")
+        captions_burned = False
+        captions_note = ""
+        burn_job = None
+        if captions and self.subtitles_filter_available():
+            # Bare filename with cwd set to the workdir avoids filtergraph
+            # escaping problems with Windows drive letters and spaces.
+            arabic = any("\u0600" <= ch <= "\u06ff"
+                         for cap in captions for ch in cap)
+            if arabic:
+                font = "Tahoma" if sys.platform.startswith("win") \
+                    else "Noto Sans Arabic"
+            else:
+                font = "Segoe UI" if sys.platform.startswith("win") \
+                    else "DejaVu Sans"
+            style = (f"FontName={font},FontSize=24,Bold=1,"
+                     "PrimaryColour=&HFFFFFF,OutlineColour=&H000000,"
+                     "BorderStyle=1,Outline=2,Shadow=0,Alignment=2,MarginV=64")
+            burn_vf = (f"{base_vf},subtitles=filename='{srt.name}'"
+                       f":original_size=720x1280:force_style='{style}'")
+            burn_cmd = ["ffmpeg", "-y", "-i", input_path, "-t", str(seconds),
+                        "-vf", burn_vf,
+                        "-c:a", "aac", "-pix_fmt", "yuv420p", str(out)]
+            burn_job = run_sandboxed(burn_cmd, workdir, timeout_s=120)
+            if burn_job["returncode"] == 0 and out.exists():
+                captions_burned = True
+                job, cmd = burn_job, burn_cmd
+            else:
+                captions_note = (
+                    "Burning captions failed with return code "
+                    f"{burn_job['returncode']}; kept sidecar subtitles only.")
+        elif captions:
+            captions_note = ("ffmpeg subtitles filter is not available on "
+                             "this machine; kept sidecar subtitles only.")
+        if not captions_burned:
+            cmd = ["ffmpeg", "-y", "-i", input_path, "-t", str(seconds),
+                   "-vf", base_vf,
+                   "-c:a", "aac", "-pix_fmt", "yuv420p", str(out)]
+            job = run_sandboxed(cmd, workdir, timeout_s=120)
         probe = self.probe(out) if job["returncode"] == 0 else {"available": False}
         ok = job["returncode"] == 0 and out.exists()
         result = {
             "available": ok,
             "status": "done" if ok else "failed",
             "output_path": str(out), "captions_path": str(srt),
+            "captions_burned": captions_burned,
+            "captions_mode": "burned" if captions_burned else "sidecar",
             "command": cmd, "job": job, "probe": probe,
         }
+        if captions_note:
+            result["captions_note"] = captions_note
+            if burn_job is not None:
+                result["captions_stderr_tail"] = (
+                    burn_job.get("stderr") or "")[-1500:]
         if not ok:
             result["reason"] = (
                 f"ffmpeg vertical export failed with return code "
@@ -406,38 +465,70 @@ class Hands(BaseAgent):
 
     MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
 
-    def scaffold_landing(self, workdir: Path, title: str, accent: str = "#0e7c7b") -> dict:
+    def scaffold_landing(self, workdir: Path, title: str,
+                         accent: str = "#0e7c7b",
+                         tokens: dict | None = None) -> dict:
         site = Path(workdir).resolve() / "landing"
         site.mkdir(parents=True, exist_ok=True)
-        safe_title = re.sub(r"[<>]", "", title)[:120]
+        colors = dict((tokens or {}).get("color") or {})
+        canvas = colors.get("canvas", "#0a1628")
+        surface = colors.get("surface", "#12233d")
+        text_color = colors.get("text", "#f2f6fb")
+        muted = colors.get("muted", "#a9bcd3")
+        accent = colors.get("accent", accent)
+        on_accent = colors.get("on_accent", "#ffffff")
+        font = ((tokens or {}).get("font") or {}).get(
+            "family", "system-ui, 'Segoe UI', Tahoma, sans-serif")
+        arabic = any("\u0600" <= ch <= "\u06ff" for ch in title)
+        lang, direction = ("ar", "rtl") if arabic else ("en", "ltr")
+        body_text = ("صفحة هبوط بناها فريق الوكلاء العشرة في بيئة اختبار."
+                     if arabic else
+                     "Built by the ten agent team in a sandbox. Test run only.")
+        cta_text = "ابدأ" if arabic else "Start"
+        safe_title = html.escape(title.strip())
+        # The stylesheet is inlined as well as written to style.css: the
+        # control room previews index.html on its own, so a linked sheet
+        # would not load there and the page would render unstyled black
+        # text on the dark preview background.
+        css = (
+            f"body {{ font-family: {font}; background: {canvas}; "
+            f"color: {text_color}; margin: 0; padding: 40px; "
+            f"line-height: 1.6; }}\n"
+            f"main {{ background: {surface}; border-radius: 16px; "
+            f"padding: 40px; max-width: 760px; margin: 0 auto; }}\n"
+            f"h1 {{ color: {text_color}; font-size: 40px; line-height: 1.25; "
+            f"white-space: normal; overflow-wrap: break-word; "
+            f"text-overflow: clip; }}\n"
+            f"p {{ color: {muted}; font-size: 18px; }}\n"
+            f"button {{ background: {accent}; color: {on_accent}; border: 0; "
+            f"border-radius: 10px; padding: 14px 28px; min-height: 44px; "
+            f"font-size: 17px; cursor: pointer; }}\n")
         (site / "index.html").write_text(f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="{lang}" dir="{direction}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{safe_title}</title>
 <link rel="stylesheet" href="style.css">
+<style>
+{css}</style>
 </head>
 <body>
 <main>
 <h1>{safe_title}</h1>
-<p>Built by the ten agent team in a sandbox. Test run only.</p>
-<button id="cta" type="button">Start</button>
+<p>{body_text}</p>
+<button id="cta" type="button">{cta_text}</button>
 <p id="status" role="status"></p>
 </main>
 <script src="app.js"></script>
 </body>
 </html>
 """, encoding="utf-8")
-        (site / "style.css").write_text(
-            f"body {{ font-family: system-ui, sans-serif; background: #0a1628; "
-            f"color: #f2f6fb; margin: 0; padding: 40px; }}\n"
-            f"button {{ background: {accent}; color: #fff; border: 0; "
-            f"border-radius: 10px; padding: 14px 28px; min-height: 44px; }}\n",
-            encoding="utf-8")
+        (site / "style.css").write_text(css, encoding="utf-8")
+        started = "بدأنا" if arabic else "Started"
         (site / "app.js").write_text(
             "document.getElementById('cta').addEventListener('click', () => {\n"
-            "  document.getElementById('status').textContent = 'Started';\n"
+            f"  document.getElementById('status').textContent = '{started}';\n"
             "});\n", encoding="utf-8")
         (site / "test_landing.py").write_text(
             "from pathlib import Path\n"
@@ -446,11 +537,18 @@ class Hands(BaseAgent):
             "assert '<h1>' in html, 'missing heading'\n"
             "assert 'id=\"cta\"' in html, 'missing call to action'\n"
             "assert 'min-height: 44px' in css, 'touch target too small'\n"
+            f"assert 'background: {canvas}' in html, 'inline canvas missing'\n"
+            f"assert 'color: {text_color}' in html, 'inline text color missing'\n"
+            "assert 'overflow-wrap: break-word' in css, 'heading must wrap'\n"
             "print('landing tests passed')\n", encoding="utf-8")
         result = run_sandboxed([sys.executable, "test_landing.py"], site, timeout_s=30)
         files = sorted(p.name for p in site.iterdir() if p.is_file())
         return {"path": str(site), "files": files, "test": result,
-                "tests_passed": result["returncode"] == 0}
+                "tests_passed": result["returncode"] == 0,
+                "lang": lang, "dir": direction,
+                "colors": {"canvas": canvas, "surface": surface,
+                           "text": text_color, "muted": muted,
+                           "accent": accent, "on_accent": on_accent}}
 
     def generate_wrapper(self, openapi: dict) -> dict:
         """Generate a typed wrapper spec and module from an OpenAPI document."""
@@ -505,13 +603,13 @@ class Hands(BaseAgent):
     def run(self, ctx, task: Task) -> dict:
         self.use_tool("file_write_sandbox")
         workdir = ctx.store.sandbox_path(ctx.run_id, "hands")
-        accent = task.inputs.get("accent")
-        if not accent:
-            design = (task.inputs.get("_deps") or {}).get("design") or {}
-            accent = ((design.get("tokens") or {}).get("color") or {}).get(
-                "accent", "#0e7c7b")
+        design = (task.inputs.get("_deps") or {}).get("design") or {}
+        tokens = task.inputs.get("tokens") or design.get("tokens")
+        accent = task.inputs.get("accent") or (
+            ((tokens or {}).get("color") or {}).get("accent", "#0e7c7b"))
         scaffold = self.scaffold_landing(
-            workdir, task.inputs.get("title", "Test product"), accent)
+            workdir, task.inputs.get("title", "Test product"), accent,
+            tokens=tokens)
         wrapper = None
         if task.inputs.get("openapi"):
             wrapper = self.generate_wrapper(task.inputs["openapi"])
