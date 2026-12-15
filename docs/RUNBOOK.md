@@ -1,0 +1,50 @@
+# Operator runbook
+
+## Start and stop
+
+```bash
+python3 run.py            # control room on http://127.0.0.1:8765
+python3 run.py acceptance # acceptance scenario, exits with a status code
+```
+
+Stop with Ctrl+C. State survives in the data directory.
+
+## Configuration checks
+
+- Health: `curl http://127.0.0.1:8765/api/health`
+- Agents: `curl http://127.0.0.1:8765/api/agents`
+- Model provider: set TEAM_MODEL_BASE_URL and TEAM_MODEL_NAME for a real
+  model. Without them the deterministic mock provider is used and the
+  ledger cost stays zero.
+
+## Budgets and approvals
+
+- Every run has a token budget. The Accountant enforces hard stops and
+  the ledger reconciles with recorded calls.
+- Pending approvals appear in the control room and at `/api/approvals`.
+  Approve only the exact payload shown. Edited payloads need new approval.
+
+## Failures
+
+- Task failed: read the task error in the run detail. Dependents are
+  blocked, not silently skipped.
+- ffmpeg or Blender unavailable: the job artifact says so honestly.
+  Install the tool and rerun. No output was faked in the meantime.
+- Budget exceeded: raise the run budget or narrow the goal. Partial
+  artifacts remain available with provenance.
+- Server unreachable: check the bind address and port, and whether
+  TEAM_ACCESS_TOKEN is set and the client sends X-Team-Token.
+
+## Backup and restore
+
+Back up the whole data directory: it holds team.db, artifacts, and
+sandboxes. Restore by copying it back and starting the server with the
+same TEAM_DATA_DIR. Verify with `/api/runs` and one artifact download.
+
+## Incident handling
+
+- Suspected secret exposure: rotate the secret at its provider first, then
+  search audit and events for the run. Secrets are redacted before storage,
+  but rotation is still the safe move.
+- Runaway run: pause or cancel from the control room, then read the
+  ledger and audit before resuming anything.

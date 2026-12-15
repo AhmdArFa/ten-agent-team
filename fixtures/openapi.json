@@ -1,0 +1,1 @@
+{"info":{"title":"Fixture Orders API","version":"1.0.0"},"openapi":"3.0.0","paths":{"/orders":{"get":{"operationId":"list_orders","summary":"List orders"},"post":{"operationId":"create_order","summary":"Create an order"}},"/orders/{id}":{"delete":{"operationId":"delete_order","summary":"Delete an order"},"get":{"operationId":"get_order","summary":"Get one order"}}}}

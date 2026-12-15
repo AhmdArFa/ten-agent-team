@@ -1,0 +1,24 @@
+# Runtime data: database, artifacts, sandboxes
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Media and render outputs outside artifacts
+*.mp4
+*.png
+!docs/*.png

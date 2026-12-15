@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ten Agent Team</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand"><span class="dot" aria-hidden="true"></span>
+    <div><h1 id="t-title">فريق الوكلاء العشرة</h1>
+    <p id="t-subtitle">غرفة تحكم واحدة لهدف واحد وفريق كامل</p></div>
+  </div>
+  <button id="lang-btn" type="button">English</button>
+</header>
+
+<main>
+  <section class="card" aria-labelledby="goal-h">
+    <h2 id="goal-h">هدف جديد</h2>
+    <label for="goal" id="t-goal-label">اكتب الهدف</label>
+    <textarea id="goal" rows="3" placeholder="مثال: جهز حزمة إطلاق منتج تجريبي"></textarea>
+    <label for="budget" id="t-budget-label">ميزانية التوكن</label>
+    <input id="budget" type="number" value="200000" min="1000">
+    <div class="row">
+      <button id="start-btn" class="primary" type="button">ابدأ الهدف</button>
+      <button id="acceptance-btn" type="button">شغل اختبار القبول الكامل</button>
+    </div>
+    <p id="status" role="status"></p>
+  </section>
+
+  <section class="card" aria-labelledby="agents-h">
+    <h2 id="agents-h">الوكلاء</h2>
+    <div id="agents" class="grid"></div>
+  </section>
+
+  <section class="card" aria-labelledby="run-h">
+    <div class="row spread">
+      <h2 id="run-h">التشغيل الحالي</h2>
+      <div class="row">
+        <button id="pause-btn" type="button">إيقاف مؤقت</button>
+        <button id="resume-btn" type="button">استئناف</button>
+        <button id="cancel-btn" class="danger" type="button">إلغاء</button>
+      </div>
+    </div>
+    <p id="run-meta" class="muted">لا يوجد تشغيل بعد.</p>
+    <h3 id="t-tasks">المهام</h3>
+    <ul id="tasks" class="list"></ul>
+    <h3 id="t-approvals">الموافقات</h3>
+    <ul id="approvals" class="list"></ul>
+    <h3 id="t-artifacts">المخرجات</h3>
+    <ul id="artifacts" class="list"></ul>
+    <h3 id="t-ledger">التكلفة والسياق</h3>
+    <pre id="ledger" class="box"></pre>
+    <h3 id="t-events">السجل المباشر</h3>
+    <pre id="events" class="box" aria-live="polite"></pre>
+  </section>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>

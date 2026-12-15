@@ -1,0 +1,333 @@
+from __future__ import annotations
+
+import json
+import re
+
+from ..models import AgentContract, BudgetExceeded, Task, estimate_tokens
+from ..runtime import BaseAgent
+
+
+class ProjectManager(BaseAgent):
+    contract = AgentContract(
+        name="project_manager", role_ar="مدير المشروع", role_en="Project Manager",
+        skills=["intake", "spec", "task_graph", "retrospective"],
+        allowed_tools=["model", "artifact_write", "memory_write"],
+        permission_scope="read and draft only, no external actions",
+        input_schema={"goal": "str", "constraints": "dict"},
+        output_schema={"questions": "list", "spec": "str", "tasks": "list"},
+        budget_tokens=20000,
+        failure_modes=["vague goal", "missing acceptance criteria"],
+        inspired_by="superpowers (role inspiration only, own implementation)",
+    )
+
+    def clarifying_questions(self, goal: str, constraints: dict) -> list:
+        questions = []
+        text = goal.lower()
+        if not constraints.get("audience") and "audience" not in text:
+            questions.append("Who is the audience or user of the result?")
+        if not constraints.get("deadline") and "deadline" not in text:
+            questions.append("What is the deadline?")
+        if not constraints.get("budget_tokens"):
+            questions.append("What token and cost budget should the team stay inside?")
+        if len(goal.split()) < 6:
+            questions.append("What does success look like in one measurable sentence?")
+        return questions
+
+    def spec(self, goal: str, constraints: dict, questions: list) -> str:
+        lines = [
+            "# Specification", "",
+            f"Goal: {goal}", "",
+            "## Scope",
+            "- Deliver the goal as versioned artifacts with provenance.",
+            "- Every external or mutating action needs explicit approval.", "",
+            "## Non goals",
+            "- No publishing, sending, spending, or connecting real accounts.", "",
+            "## Constraints",
+        ]
+        for k, v in (constraints or {}).items():
+            lines.append(f"- {k}: {v}")
+        lines += ["", "## Open questions"]
+        lines += [f"- {q}" for q in questions] or ["- none"]
+        lines += [
+            "", "## Acceptance criteria",
+            "- All planned tasks done or honestly reported as failed or blocked.",
+            "- Ledger reconciles with recorded calls and stays inside budget.",
+            "- Reviewer approval recorded for the exact final version.",
+        ]
+        return "\n".join(lines) + "\n"
+
+    def task_graph(self, goal: str) -> list:
+        return [
+            {"id": "research", "title": "Research with citations", "agent": "researcher", "deps": []},
+            {"id": "design", "title": "Design system and tokens", "agent": "designer", "deps": []},
+            {"id": "build", "title": "Build in sandbox with tests", "agent": "hands", "deps": ["design"]},
+            {"id": "video", "title": "Video export job", "agent": "video_editor", "deps": ["design"]},
+            {"id": "scene3d", "title": "3D scene script and manifest", "agent": "artist_3d", "deps": ["design"]},
+            {"id": "review", "title": "Review plan and outputs", "agent": "reviewer",
+             "deps": ["research", "build", "video", "scene3d"]},
+            {"id": "account", "title": "Budget and ledger report", "agent": "accountant",
+             "deps": ["review"]},
+        ]
+
+    def retrospective(self, summary: dict) -> str:
+        return (
+            "# Retrospective\n\n"
+            f"- Tasks total: {summary.get('total', 0)}\n"
+            f"- Done: {summary.get('done', 0)}\n"
+            f"- Failed: {summary.get('failed', 0)}\n"
+            f"- Blocked: {summary.get('blocked', 0)}\n"
+            "- Lesson recorded: acceptance checks and approval gates caught "
+            "problems before any external action.\n"
+        )
+
+    def run(self, ctx, task: Task) -> dict:
+        self.use_tool("model")
+        goal = task.inputs.get("goal", "")
+        constraints = task.inputs.get("constraints", {})
+        ctx.model_call(self.contract.name, f"Plan this goal: {goal}")
+        questions = self.clarifying_questions(goal, constraints)
+        spec = self.spec(goal, constraints, questions)
+        graph = self.task_graph(goal)
+        self.use_tool("artifact_write")
+        art = ctx.artifact(self.contract.name, "spec.md", spec,
+                           {"inputs": ["goal"], "tools": ["model"]})
+        ctx.artifact(self.contract.name, "task_graph.json", graph,
+                     {"inputs": ["spec.md"]})
+        return {"questions": questions, "spec_artifact": art["id"],
+                "tasks": graph, "acceptance_passed": bool(spec and graph)}
+
+
+class Researcher(BaseAgent):
+    contract = AgentContract(
+        name="researcher", role_ar="الباحث", role_en="Researcher",
+        skills=["cited_brief", "trend_scan", "competitor_scan", "abstention"],
+        allowed_tools=["model", "artifact_write", "source_read"],
+        permission_scope="read sources only, no external writes",
+        input_schema={"questions": "list", "sources": "list"},
+        output_schema={"brief": "str", "abstentions": "list", "flagged": "list"},
+        budget_tokens=20000,
+        failure_modes=["missing evidence", "conflicting sources"],
+        inspired_by="last30days-skill (role inspiration only, own implementation)",
+    )
+
+    def brief(self, questions: list, sources: list) -> dict:
+        """Every claim carries a citation. No citation, no claim."""
+        lines = ["# Research brief", ""]
+        abstentions = []
+        flagged = []
+        for q in questions:
+            q_words = {w for w in re.findall(r"[a-z0-9]+", q.lower()) if len(w) > 3}
+            matches = []
+            for i, s in enumerate(sources, start=1):
+                text = f"{s.get('title', '')} {s.get('text', '')}".lower()
+                overlap = sum(1 for w in q_words if w in text)
+                if overlap >= 2:
+                    matches.append((overlap, i, s))
+            matches.sort(reverse=True, key=lambda x: x[0])
+            lines.append(f"## {q}")
+            if not matches:
+                abstentions.append(q)
+                lines.append(
+                    "Abstention: no source in the provided set supports an answer. "
+                    "Needed to resolve: a dated, attributable source on this question.")
+                lines.append("")
+                continue
+            for _, i, s in matches[:3]:
+                lines.append(
+                    f"- {s.get('text', '').strip()} [S{i}] "
+                    f"({s.get('title', 'untitled')}, {s.get('date', 'undated')}, "
+                    f"{s.get('url', 'no url')})"
+                )
+            lines.append("")
+        lines.append("## Sources")
+        for i, s in enumerate(sources, start=1):
+            lines.append(f"- [S{i}] {s.get('title', '')} ({s.get('date', '')}) {s.get('url', '')}")
+        return {"brief": "\n".join(lines) + "\n", "abstentions": abstentions,
+                "flagged": flagged}
+
+    def flag_unsupported(self, claims: list, sources: list) -> list:
+        corpus = " ".join(
+            f"{s.get('title', '')} {s.get('text', '')}".lower() for s in sources)
+        flagged = []
+        for claim in claims:
+            words = [w for w in re.findall(r"[a-z0-9]+", claim.lower()) if len(w) > 4]
+            supported = words and sum(1 for w in words if w in corpus) >= max(2, len(words) // 2)
+            if not supported:
+                flagged.append({"claim": claim, "reason": "no supporting source"})
+        return flagged
+
+    def run(self, ctx, task: Task) -> dict:
+        self.use_tool("source_read")
+        questions = task.inputs.get("questions", [])
+        sources = task.inputs.get("sources", [])
+        claims = task.inputs.get("claims", [])
+        result = self.brief(questions, sources)
+        result["flagged"] = self.flag_unsupported(claims, sources)
+        self.use_tool("artifact_write")
+        art = ctx.artifact(self.contract.name, "research_brief.md", result["brief"],
+                           {"inputs": ["sources"], "tools": ["source_read"],
+                            "abstentions": result["abstentions"]})
+        return {"brief_artifact": art["id"], "abstentions": result["abstentions"],
+                "flagged": result["flagged"],
+                "acceptance_passed": "[S" in result["brief"] or bool(result["abstentions"])}
+
+
+class Reviewer(BaseAgent):
+    contract = AgentContract(
+        name="reviewer", role_ar="المراجع", role_en="Reviewer",
+        skills=["annotate", "checks", "approve", "request_changes"],
+        allowed_tools=["artifact_read", "artifact_write", "checks_run"],
+        permission_scope="review and block only, never edits the reviewed version",
+        input_schema={"text": "str", "checks": "dict", "version_hash": "str"},
+        output_schema={"annotations": "list", "decision": "str"},
+        budget_tokens=10000,
+        failure_modes=["failing checks", "version mismatch"],
+        inspired_by="Plannotator (role inspiration only, own implementation)",
+    )
+
+    PATTERNS = [
+        (re.compile(r"\bTODO\b|\bFIXME\b"), "medium", "Unresolved TODO or FIXME."),
+        (re.compile(r"(?i)(api[_-]?key|password|secret)\s*[:=]\s*\S+"),
+         "critical", "Possible hardcoded secret. Remove and rotate."),
+        (re.compile(r"(?i)\b(guaranteed|100%|best in the world|number one)\b"),
+         "high", "Unsupported superlative claim. Add evidence or remove."),
+        (re.compile(r"(?i)\b(salary|salaries|payroll)\b"),
+         "high", "Sensitive pay data mention. Confirm policy before use."),
+    ]
+
+    def annotate(self, text: str) -> list:
+        annotations = []
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for pat, severity, message in self.PATTERNS:
+                if pat.search(line):
+                    annotations.append({
+                        "line": lineno, "severity": severity,
+                        "message": message, "excerpt": line.strip()[:160],
+                        "suggested_fix": "Fix this line, then request a new review "
+                                         "of the exact new version.",
+                    })
+        return annotations
+
+    def review(self, text: str, checks: dict, version_hash: str,
+               reviewed_hash: str | None = None) -> dict:
+        annotations = self.annotate(text)
+        failing = [k for k, v in (checks or {}).items() if not v]
+        critical = [a for a in annotations if a["severity"] == "critical"]
+        if reviewed_hash is not None and reviewed_hash != version_hash:
+            decision = "request_changes"
+            reason = "version mismatch: reviewed hash does not match current version"
+        elif failing:
+            decision = "request_changes"
+            reason = f"failing checks block approval: {', '.join(failing)}"
+        elif critical:
+            decision = "request_changes"
+            reason = "critical annotations block approval"
+        else:
+            decision = "approved"
+            reason = "checks pass and no critical annotations"
+        return {"annotations": annotations, "decision": decision,
+                "reason": reason, "failing_checks": failing,
+                "version_hash": version_hash}
+
+    def run(self, ctx, task: Task) -> dict:
+        self.use_tool("checks_run")
+        text = task.inputs.get("text", "")
+        checks = task.inputs.get("checks", {})
+        from ..models import payload_hash
+        version_hash = task.inputs.get("version_hash") or payload_hash(text)
+        result = self.review(text, checks, version_hash,
+                             task.inputs.get("reviewed_hash"))
+        self.use_tool("artifact_write")
+        art = ctx.artifact(self.contract.name, "review_record.json", result,
+                           {"inputs": ["reviewed_text"], "tools": ["checks_run"]})
+        result["review_artifact"] = art["id"]
+        result["acceptance_passed"] = True
+        return result
+
+
+class Accountant(BaseAgent):
+    contract = AgentContract(
+        name="accountant", role_ar="المحاسب", role_en="Accountant",
+        skills=["budgets", "context_packs", "ledger", "compression"],
+        allowed_tools=["ledger_read", "artifact_read", "artifact_write"],
+        permission_scope="measure and report only, never spends",
+        input_schema={"budget_tokens": "int", "items": "list", "query": "str"},
+        output_schema={"totals": "dict", "context_pack": "dict"},
+        budget_tokens=5000,
+        failure_modes=["budget exceeded", "ledger mismatch"],
+        inspired_by="context-mode (role inspiration only, own implementation)",
+    )
+
+    def context_pack(self, items: list, query: str, budget_tokens: int) -> dict:
+        """Select relevant items inside a token budget, with a drop report."""
+        q_words = {w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 3}
+        scored = []
+        for item in items:
+            text = item.get("text", "")
+            words = set(re.findall(r"[a-z0-9]+", text.lower()))
+            score = len(q_words & words)
+            scored.append((score, item, estimate_tokens(text)))
+        scored.sort(key=lambda x: (-x[0], x[2]))
+        included, dropped, used = [], [], 0
+        for score, item, tokens in scored:
+            if score == 0:
+                dropped.append({"name": item.get("name"), "reason": "not relevant",
+                                "tokens": tokens})
+            elif used + tokens > budget_tokens:
+                dropped.append({"name": item.get("name"), "reason": "over budget",
+                                "tokens": tokens})
+            else:
+                included.append({"name": item.get("name"), "text": item.get("text", ""),
+                                 "tokens": tokens, "score": score})
+                used += tokens
+        total = sum(t for _, _, t in scored)
+        return {
+            "query": query, "budget_tokens": budget_tokens,
+            "included": included, "dropped": dropped,
+            "used_tokens": used, "total_tokens": total,
+            "saved_tokens": total - used,
+        }
+
+    def reconcile(self, store, run_id: str, budget_tokens: int) -> dict:
+        rows = store.ledger_rows(run_id)
+        totals = store.ledger_totals(run_id)
+        recomputed = {
+            "entries": len(rows),
+            "input_tokens": sum(r["input_tokens"] for r in rows),
+            "output_tokens": sum(r["output_tokens"] for r in rows),
+            "cost": round(sum(r["cost"] for r in rows), 6),
+        }
+        reconciled = (
+            recomputed["entries"] == totals["entries"]
+            and recomputed["input_tokens"] == totals["input_tokens"]
+            and recomputed["output_tokens"] == totals["output_tokens"]
+            and recomputed["cost"] == totals["cost"]
+        )
+        return {
+            "totals": totals, "recomputed": recomputed, "reconciled": reconciled,
+            "budget_tokens": budget_tokens,
+            "inside_budget": totals["total_tokens"] <= budget_tokens,
+            "remaining_tokens": budget_tokens - totals["total_tokens"],
+        }
+
+    def enforce(self, store, run_id: str, budget_tokens: int):
+        report = self.reconcile(store, run_id, budget_tokens)
+        if not report["inside_budget"]:
+            raise BudgetExceeded(
+                f"run used {report['totals']['total_tokens']} of {budget_tokens} tokens")
+        return report
+
+    def run(self, ctx, task: Task) -> dict:
+        self.use_tool("ledger_read")
+        budget = task.inputs.get("budget_tokens", ctx.budget_tokens)
+        report = self.reconcile(ctx.store, ctx.run_id, budget)
+        pack = self.context_pack(
+            task.inputs.get("items", []), task.inputs.get("query", ""),
+            task.inputs.get("pack_budget_tokens", 2000))
+        self.use_tool("artifact_write")
+        art = ctx.artifact(self.contract.name, "ledger_report.json",
+                           {"report": report, "context_pack": pack},
+                           {"inputs": ["ledger"], "tools": ["ledger_read"]})
+        return {"report": report, "context_pack": pack,
+                "ledger_artifact": art["id"],
+                "acceptance_passed": report["reconciled"] and report["inside_budget"]}

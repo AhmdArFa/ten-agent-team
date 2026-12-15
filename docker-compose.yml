@@ -1,0 +1,12 @@
+services:
+  ten-agent-team:
+    build: .
+    ports:
+      - "127.0.0.1:8765:8765"
+    environment:
+      TEAM_ACCESS_TOKEN: "${TEAM_ACCESS_TOKEN:-}"
+      TEAM_MODEL_BASE_URL: "${TEAM_MODEL_BASE_URL:-}"
+      TEAM_MODEL_API_KEY: "${TEAM_MODEL_API_KEY:-}"
+      TEAM_MODEL_NAME: "${TEAM_MODEL_NAME:-}"
+    volumes:
+      - ./data:/app/data
