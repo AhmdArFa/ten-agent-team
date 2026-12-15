@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ..models import (AgentContract, ApprovalRequired, Task, goal_language,
                       language_name)
+from ..quality import blocking, check_tokens
 from ..runtime import BaseAgent, run_sandboxed
 
 
@@ -22,18 +23,22 @@ class Designer(BaseAgent):
         output_schema={"design_md": "str", "tokens": "dict", "critique": "list"},
         budget_tokens=10000,
         failure_modes=["token violations", "inaccessible contrast"],
-        inspired_by="awesome-design-md (role inspiration only, own implementation)",
+        inspired_by="awesome-design-md and ui-ux-pro-max patterns (role inspiration only, own implementation)",
     )
 
     def tokens(self, brief: str) -> dict:
         # Deterministic palette choice from the brief, one working accent.
         warm = any(w in brief.lower() for w in ("warm", "food", "sun", "دافئ"))
         accent = "#b45309" if warm else "#0e7c7b"
+        # Accent colored text needs a lighter step to reach 4.5 to 1 on
+        # dark surfaces; the accent itself stays the working fill color.
+        accent_text = "#fbbf24" if warm else "#5eead4"
         return {
             "color": {
                 "canvas": "#0a1628", "surface": "#12233d", "surface_muted": "#1a2f4d",
                 "text": "#f2f6fb", "muted": "#a9bcd3", "border": "#27405f",
-                "accent": accent, "on_accent": "#ffffff", "gold": "#c9a227",
+                "accent": accent, "accent_text": accent_text,
+                "on_accent": "#ffffff", "gold": "#c9a227",
                 "danger": "#d64545", "success": "#2e9e6b",
             },
             "font": {"family": "system-ui, 'Segoe UI', Tahoma, sans-serif",
@@ -122,6 +127,7 @@ Brief: {brief}
         # one accent rule always hold. The model writes the rationale
         # for this brief and palette, it does not pick raw hex values.
         tokens = self.tokens(brief)
+        quality_checks = check_tokens(tokens)
         design = self.design_md(brief, tokens)
         critique = self.critique(task.inputs.get("observed_colors", []), tokens)
         self.use_tool("model")
@@ -155,10 +161,16 @@ Brief: {brief}
                           {"inputs": ["DESIGN.md"]})
         ctx.artifact(self.contract.name, "tokens.css", self.css_variables(tokens),
                      {"inputs": ["tokens.json"]})
+        ctx.artifact(self.contract.name, "design_checks.json",
+                     {"checks": quality_checks,
+                      "blocking": blocking(quality_checks)},
+                     {"inputs": ["tokens.json"], "tools": ["artifact_read"]})
         return {"design_artifact": a1["id"], "tokens_artifact": a2["id"],
                 "tokens": tokens, "critique": critique,
+                "quality_checks": quality_checks,
                 "mode": generated["mode"],
-                "acceptance_passed": bool(tokens["color"]["accent"])}
+                "acceptance_passed": bool(tokens["color"]["accent"])
+                and not blocking(quality_checks)}
 
 
 class VideoEditor(BaseAgent):
@@ -368,6 +380,12 @@ class VideoEditor(BaseAgent):
         result = self.export_vertical(workdir, input_path, captions)
         result["captions"] = captions
         result["captions_written_by"] = captions_mode
+        result["hyperframes_detected"] = shutil.which(
+            "hyperframes") is not None
+        result["hyperframes_note"] = (
+            "Hyperframes is detected and reported only; this export ran "
+            "through ffmpeg." if result["hyperframes_detected"] else
+            "Hyperframes not installed; export ran through ffmpeg.")
         ctx.tool_charge(self.contract.name, "ffmpeg", "vertical export")
         self.use_tool("artifact_write")
         art = ctx.artifact(self.contract.name, "video_job.json", result,
@@ -519,7 +537,7 @@ class Hands(BaseAgent):
         name="hands", role_ar="الإيدين", role_en="Hands",
         skills=["scaffold", "build", "test", "cli_wrapper_generation"],
         allowed_tools=["sandbox_exec", "artifact_write", "file_write_sandbox",
-                       "model"],
+                       "model", "mcp"],
         permission_scope="sandbox writes only, mutating external commands need approval",
         input_schema={"brief": "str", "openapi": "dict"},
         output_schema={"scaffold": "dict", "wrapper": "dict"},
@@ -542,6 +560,7 @@ class Hands(BaseAgent):
         text_color = colors.get("text", "#f2f6fb")
         muted = colors.get("muted", "#a9bcd3")
         accent = colors.get("accent", accent)
+        accent_text = colors.get("accent_text", accent)
         on_accent = colors.get("on_accent", "#ffffff")
         font = ((tokens or {}).get("font") or {}).get(
             "family", "system-ui, 'Segoe UI', Tahoma, sans-serif")
@@ -589,7 +608,7 @@ class Hands(BaseAgent):
             f"gap: 20px; }}\n"
             f".hero {{ background: {surface}; border: 1px solid {border}; "
             f"border-radius: 20px; padding: 48px 40px; }}\n"
-            f".eyebrow {{ color: {accent}; font-weight: 700; font-size: 14px; "
+            f".eyebrow {{ color: {accent_text}; font-weight: 700; font-size: 14px; "
             f"letter-spacing: 0.04em; margin: 0 0 12px; }}\n"
             f"h1 {{ color: {text_color}; font-size: 42px; line-height: 1.25; "
             f"margin: 0 0 16px; white-space: normal; "
@@ -725,6 +744,14 @@ class Hands(BaseAgent):
         ctx.tool_charge(self.contract.name, "sandbox_exec", " ".join(cmd[:3]))
         return result
 
+    def call_mcp_tool(self, ctx, server: str, tool: str,
+                      arguments: dict | None = None,
+                      approval_id: str | None = None) -> dict:
+        """Use a configured MCP tool. Mutating tools need exact approval."""
+        self.use_tool("mcp")
+        return ctx.mcp_call(self.contract.name, server, tool,
+                            arguments or {}, approval_id=approval_id)
+
     def write_copy(self, ctx, task: Task) -> tuple:
         """Landing copy from the model when connected, else templates."""
         goal = task.inputs.get("goal", "") or task.inputs.get("brief", "")
@@ -804,6 +831,16 @@ class Hands(BaseAgent):
         if wrapper:
             ctx.artifact(self.contract.name, "generated_wrapper.py",
                          wrapper["module"], {"inputs": ["openapi fixture"]})
+        mcp_result = None
+        if task.inputs.get("mcp_call"):
+            call = task.inputs["mcp_call"]
+            mcp_result = self.call_mcp_tool(
+                ctx, str(call.get("server", "")), str(call.get("tool", "")),
+                call.get("arguments") or {},
+                approval_id=call.get("approval_id"))
+            ctx.artifact(self.contract.name, "mcp_result.json", mcp_result,
+                         {"inputs": ["mcp_call"], "tools": ["mcp"]})
         return {"scaffold": scaffold, "wrapper": wrapper,
+                "mcp_result": mcp_result,
                 "landing_artifact": art["id"], "mode": copy_mode,
                 "acceptance_passed": scaffold["tests_passed"]}

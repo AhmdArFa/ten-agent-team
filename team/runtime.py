@@ -7,8 +7,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from .mcp import MCPError, MCPRegistry
 from .models import ApprovalRequired, BudgetExceeded, PermissionError_, Task, TaskStatus, now
 from .providers import ProviderError, get_provider
+from .research import live_research
 
 # Environment keys that must never leak into sandbox subprocesses.
 SECRET_ENV_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH", "CREDENTIAL")
@@ -148,6 +150,60 @@ class RunContext:
 
     def tool_charge(self, agent: str, tool: str, detail: str = ""):
         self.store.ledger_add(self.run_id, agent, "tool", tool, 0, 0, 0.0, detail)
+
+    @property
+    def mcp(self) -> MCPRegistry:
+        registry = getattr(self, "_mcp_registry", None)
+        if registry is None:
+            registry = MCPRegistry.from_env()
+            self._mcp_registry = registry
+        return registry
+
+    def mcp_call(self, agent: str, server: str, tool: str,
+                 arguments: dict | None = None,
+                 approval_id: str | None = None) -> dict:
+        """Call a configured MCP tool through permission and approval rules.
+
+        Read only tools run directly. Mutating tools (including unknown
+        tools, which are classified mutating) need an approval bound to
+        the exact server, tool, and arguments payload. Arguments and
+        configured secrets are never written to logs or the ledger.
+        """
+        arguments = arguments or {}
+        cwd = self.store.sandbox_path(self.run_id, "mcp")
+        mutating = self.mcp.tool_mutating(server, tool, cwd=cwd)
+        if mutating:
+            payload = {"server": server, "tool": tool,
+                       "arguments": arguments}
+            if not approval_id:
+                raise ApprovalRequired(
+                    f"mutating MCP tool '{tool}' on '{server}' refused: "
+                    "no approval supplied")
+            self.require_approval(approval_id, payload)
+        try:
+            result = self.mcp.call(server, tool, arguments, cwd=cwd)
+        except MCPError as e:
+            self.tool_charge(agent, f"mcp:{server}/{tool}", "failed")
+            self.log(agent, f"MCP tool {server}/{tool} failed: {e}")
+            raise
+        self.tool_charge(
+            agent, f"mcp:{server}/{tool}",
+            "mutating, approved" if mutating else "read only")
+        self.log(agent, f"MCP tool {server}/{tool} done "
+                        f"({'mutating' if mutating else 'read only'})")
+        return result
+
+    def research_sources(self, agent: str, query: str) -> dict:
+        """Live public sources, or an honest empty result for abstention."""
+        cwd = self.store.sandbox_path(self.run_id, "research")
+        result = live_research(query, registry=self.mcp, cwd=cwd)
+        if result["sources"]:
+            self.tool_charge(agent, f"research:{result['origin']}",
+                             f"{len(result['sources'])} public sources")
+            self.log(agent, f"Live research: {result['detail']}")
+        else:
+            self.log(agent, f"Live research unavailable: {result['detail']}")
+        return result
 
     def artifact(self, agent: str, name: str, content, provenance=None) -> dict:
         prov = dict(provenance or {})

@@ -96,6 +96,9 @@ const STRINGS = {
     account: "حسابي", plans: "الباقات", history: "تشغيلاتي",
     admin: "لوحة الإدارة", adminUsers: "المستخدمون",
     adminPlans: "تعديل الباقات", adminRuns: "أحدث التشغيلات",
+    adminIntegrations: "التكاملات والأدوات",
+    available: "متاح", unavailable: "غير متاح",
+    sourcesTitle: "المصادر", noSources: "مفيش مصادر متاحة، الباحث امتنع بدل ما يخترع.",
     perMonth: "جنيه شهريا", priceNote: "أسعار مبدئية قابلة للتعديل من الإدارة، الدفع الإلكتروني لسه مش موصول.",
     runsUsed: (used, quota) => quota < 0
       ? `تشغيلات الشهر: ${used} من غير حد`
@@ -175,6 +178,9 @@ const STRINGS = {
     account: "My account", plans: "Plans", history: "My runs",
     admin: "Admin panel", adminUsers: "Users",
     adminPlans: "Edit plans", adminRuns: "Recent runs",
+    adminIntegrations: "Integrations and tools",
+    available: "Available", unavailable: "Unavailable",
+    sourcesTitle: "Sources", noSources: "No sources available. The researcher abstained instead of inventing.",
     perMonth: "EGP per month",
     priceNote: "Placeholder prices, editable by the admin. Online payment is not connected yet.",
     runsUsed: (used, quota) => quota < 0
@@ -368,9 +374,26 @@ async function renderResultCards(data) {
 
   const research = byName("research_brief.md");
   if (research) {
-    cards.push(resultCard(s.cardResearch,
-      `<p class="excerpt">${esc(plainExcerpt(await artifactText(research)))}</p>` +
-      fileLinks(research)));
+    let body = `<p class="excerpt">${esc(plainExcerpt(await artifactText(research)))}</p>`;
+    const sourcesArt = byName("research_sources.json");
+    let sources = [];
+    if (sourcesArt) {
+      try {
+        const parsed = JSON.parse(await artifactText(sourcesArt));
+        sources = (parsed.sources || []).filter((src) =>
+          /^https?:\/\//.test(src.url || ""));
+      } catch (e) { /* excerpt above is enough */ }
+    }
+    if (sources.length) {
+      body += `<p><strong>${esc(s.sourcesTitle)}</strong></p><ul class="list">` +
+        sources.map((src) =>
+          `<li><a href="${esc(src.url)}" target="_blank" rel="noopener noreferrer">${esc(src.title || src.url)}</a>` +
+          (src.date ? ` <small>${esc(src.date)}</small>` : "") + `</li>`).join("") +
+        `</ul>`;
+    } else {
+      body += `<p class="muted">${esc(s.noSources)}</p>`;
+    }
+    cards.push(resultCard(s.cardResearch, body + fileLinks(research)));
   }
 
   const spec = byName("spec.md");
@@ -764,6 +787,7 @@ function applyAuthState() {
   $("t-admin-users").textContent = s.adminUsers;
   $("t-admin-plans").textContent = s.adminPlans;
   $("t-admin-runs").textContent = s.adminRuns;
+  $("t-admin-integrations").textContent = s.adminIntegrations;
   $("t-auth-name").textContent = s.authName;
   $("t-auth-email").textContent = s.authEmail;
   $("t-auth-password").textContent = s.authPassword;
@@ -915,6 +939,20 @@ async function loadAdmin() {
         });
         loadAdmin();
       }));
+    const integrations = (overview.integrations
+      && overview.integrations.integrations) || [];
+    $("admin-integrations").innerHTML = integrations.map((item) => {
+      const servers = (item.servers || []).map((srv) =>
+        `<small dir="ltr">${esc(srv.name)}: ${esc(srv.status)}` +
+        (srv.tool_count !== null && srv.tool_count !== undefined
+          ? `, ${esc(srv.tool_count)} tools` : "") + `</small>`).join("");
+      return `<div class="admin-row">
+        <span><strong>${esc(item.label)}</strong>
+        <small>${esc(item.detail || "")}</small>${servers}
+        ${item.hint ? `<small>${esc(item.hint)}</small>` : ""}</span>
+        <span class="badge ${item.available ? "done" : "failed"}">${esc(item.available ? s.available : s.unavailable)}</span>
+      </div>`;
+    }).join("");
     $("admin-runs").innerHTML = overview.recent_runs.map((r) =>
       `<li><span dir="ltr">${esc(r.user_email || "-")}</span>` +
       `<span>${esc(r.plan_code || "-")}، ${esc(r.tokens)} tokens</span>` +

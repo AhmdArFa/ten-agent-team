@@ -5,6 +5,7 @@ import re
 
 from ..models import (AgentContract, BudgetExceeded, Task, estimate_tokens,
                       goal_language, language_name)
+from ..quality import blocking, check_landing_html
 from ..runtime import BaseAgent
 
 
@@ -123,22 +124,23 @@ class Researcher(BaseAgent):
     contract = AgentContract(
         name="researcher", role_ar="الباحث", role_en="Researcher",
         skills=["cited_brief", "trend_scan", "competitor_scan", "abstention"],
-        allowed_tools=["model", "artifact_write", "source_read"],
+        allowed_tools=["model", "artifact_write", "source_read", "mcp"],
         permission_scope="read sources only, no external writes",
         input_schema={"questions": "list", "sources": "list"},
         output_schema={"brief": "str", "abstentions": "list", "flagged": "list"},
         budget_tokens=20000,
         failure_modes=["missing evidence", "conflicting sources"],
-        inspired_by="last30days-skill (role inspiration only, own implementation)",
+        inspired_by="last30days-skill and Agent-Reach patterns (role inspiration only, own implementation)",
     )
 
-    def brief(self, questions: list, sources: list) -> dict:
+    def brief(self, questions: list, sources: list,
+              retrieved_for_question: bool = False) -> dict:
         """Every claim carries a citation. No citation, no claim."""
         lines = ["# Research brief", ""]
         abstentions = []
         flagged = []
         for q in questions:
-            q_words = {w for w in re.findall(r"[a-z0-9]+", q.lower()) if len(w) > 3}
+            q_words = {w for w in re.findall(r"[a-z0-9\u0600-\u06ff]+", q.lower()) if len(w) > 3}
             matches = []
             for i, s in enumerate(sources, start=1):
                 text = f"{s.get('title', '')} {s.get('text', '')}".lower()
@@ -146,6 +148,11 @@ class Researcher(BaseAgent):
                 if overlap >= 2:
                     matches.append((overlap, i, s))
             matches.sort(reverse=True, key=lambda x: x[0])
+            if not matches and retrieved_for_question and sources:
+                # Sources were retrieved for this exact question by live
+                # research, so they are the evidence set even when the
+                # question language differs from the source language.
+                matches = [(0, i, s) for i, s in enumerate(sources, start=1)]
             lines.append(f"## {q}")
             if not matches:
                 abstentions.append(q)
@@ -172,7 +179,7 @@ class Researcher(BaseAgent):
             f"{s.get('title', '')} {s.get('text', '')}".lower() for s in sources)
         flagged = []
         for claim in claims:
-            words = [w for w in re.findall(r"[a-z0-9]+", claim.lower()) if len(w) > 4]
+            words = [w for w in re.findall(r"[a-z0-9\u0600-\u06ff]+", claim.lower()) if len(w) > 4]
             supported = words and sum(1 for w in words if w in corpus) >= max(2, len(words) // 2)
             if not supported:
                 flagged.append({"claim": claim, "reason": "no supporting source"})
@@ -181,9 +188,29 @@ class Researcher(BaseAgent):
     def run(self, ctx, task: Task) -> dict:
         self.use_tool("source_read")
         questions = task.inputs.get("questions", [])
-        sources = task.inputs.get("sources", [])
+        sources = list(task.inputs.get("sources", []))
         claims = task.inputs.get("claims", [])
-        result = self.brief(questions, sources)
+        research_origin = "provided" if sources else ""
+        research_detail = ""
+        retrieved = False
+        if not sources and task.inputs.get("live_research"):
+            # Live public research: Agent-Reach when the operator
+            # installed and enabled it, else a configured read only MCP
+            # search tool, else honest abstention below. No LinkedIn,
+            # no cookies, no logged in access, ever.
+            self.use_tool("mcp")
+            query = task.inputs.get("goal", "") or " ".join(questions)
+            live = ctx.research_sources(self.contract.name, query)
+            sources = live["sources"]
+            research_origin = live["origin"]
+            research_detail = live["detail"]
+            retrieved = bool(sources)
+        result = self.brief(questions, sources,
+                            retrieved_for_question=retrieved)
+        if not sources and research_detail:
+            result["brief"] = (
+                result["brief"].rstrip()
+                + f"\n\nLive research note: {research_detail}\n")
         result["flagged"] = self.flag_unsupported(claims, sources)
         mode = "template"
         model_name = ""
@@ -232,8 +259,23 @@ class Researcher(BaseAgent):
         art = ctx.artifact(self.contract.name, "research_brief.md", result["brief"],
                            {"inputs": ["sources"], "tools": ["source_read"],
                             "abstentions": result["abstentions"],
-                            "mode": mode, "model": model_name})
-        return {"brief_artifact": art["id"], "abstentions": result["abstentions"],
+                            "mode": mode, "model": model_name,
+                            "research_origin": research_origin})
+        public_sources = [
+            {"title": s.get("title", ""), "url": s.get("url", ""),
+             "date": s.get("date", ""), "origin": s.get("origin", research_origin)}
+            for s in sources]
+        sources_art = ctx.artifact(
+            self.contract.name, "research_sources.json",
+            {"origin": research_origin, "detail": research_detail,
+             "sources": public_sources},
+            {"inputs": ["research_brief.md"], "tools": ["source_read"]})
+        return {"brief_artifact": art["id"],
+                "sources_artifact": sources_art["id"],
+                "sources": public_sources,
+                "research_origin": research_origin,
+                "research_detail": research_detail,
+                "abstentions": result["abstentions"],
                 "flagged": result["flagged"], "mode": mode,
                 "acceptance_passed": "[S" in result["brief"] or bool(result["abstentions"])}
 
@@ -311,10 +353,34 @@ class Reviewer(BaseAgent):
         if "research" in deps:
             checks["research_brief_present"] = bool(
                 deps["research"].get("brief_artifact"))
+        # Concrete UI quality checks on the produced landing page:
+        # contrast, heading hierarchy, alt text, control labels, RTL.
+        # Blocking findings fail a named check and become annotations,
+        # so approval cannot pass a page with a real accessibility flaw.
+        ui_findings = []
+        landing_html = task.inputs.get("landing_html", "")
+        if not landing_html and "build" in deps:
+            scaffold_path = (deps["build"].get("scaffold") or {}).get("path")
+            if scaffold_path:
+                from pathlib import Path
+                page = Path(scaffold_path) / "index.html"
+                if page.exists():
+                    landing_html = page.read_text(encoding="utf-8")
+        design_tokens = (deps.get("design") or {}).get("tokens") \
+            or task.inputs.get("tokens")
+        if landing_html:
+            ui_findings = check_landing_html(landing_html, design_tokens)
+            checks["landing_ui_quality"] = not blocking(ui_findings)
         from ..models import payload_hash
         version_hash = task.inputs.get("version_hash") or payload_hash(text)
         result = self.review(text, checks, version_hash,
                              task.inputs.get("reviewed_hash"))
+        result["ui_findings"] = ui_findings
+        for finding in blocking(ui_findings):
+            result["annotations"].append({
+                "line": 0, "severity": finding["severity"],
+                "message": f"UI check {finding['check']}: {finding['detail']}",
+                "excerpt": "", "suggested_fix": finding["fix"]})
         # The decision above is deterministic code: checks, annotations,
         # version hash. The model only writes the human review notes
         # about what was actually produced, it cannot approve anything.
@@ -342,6 +408,7 @@ class Reviewer(BaseAgent):
             f"({result['reason']})\n"
             f"Checks: {json.dumps(checks, ensure_ascii=False)}\n"
             f"Annotations: {json.dumps(result['annotations'], ensure_ascii=False)}\n"
+            f"UI findings: {json.dumps(ui_findings, ensure_ascii=False)}\n"
             "Upstream task results:\n" + "\n".join(dep_lines) + "\n\n"
             "Write short review notes in Markdown: what was produced, "
             "what looks solid, what is weak or missing, and the single "

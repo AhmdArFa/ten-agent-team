@@ -115,14 +115,14 @@ implementation here is original. No code was copied from those projects.
 
 | # | Agent | Arabic | What it does |
 |---|-------|--------|--------------|
-| 1 | Designer | المصمم | Creates DESIGN.md design systems, design tokens in JSON and CSS variables, component specifications, and screenshot critiques against the tokens. |
+| 1 | Designer | المصمم | Creates DESIGN.md design systems, design tokens in JSON and CSS variables, component specifications, token quality checks (contrast, spacing and type scales), and screenshot critiques against the tokens. |
 | 2 | Video Editor | المونتير | Real ffmpeg jobs: probe, trim, vertical resize and crop, captions burned into the video when the ffmpeg subtitles filter is available (sidecar .srt kept too, honest fallback otherwise), export presets. Reports unavailable honestly if ffmpeg is missing. |
 | 3 | 3D Artist | فنان 3D | Turns a brief into a Blender Python scene script and an asset manifest, then renders through a Blender adapter when Blender is installed. Reports unavailable honestly otherwise. |
-| 4 | Researcher | الباحث | Cited research briefs. Every claim carries a source, date, and citation. Abstains when evidence is missing and flags unsupported claims. |
+| 4 | Researcher | الباحث | Cited research briefs from provided sources, Agent-Reach when the operator enabled it, or a configured MCP search tool. Every claim carries a source, date, and citation. Abstains when evidence is missing and flags unsupported claims. |
 | 5 | Project Manager | مدير المشروع | Intake questions, specification, task graph with dependencies and acceptance criteria, and a retrospective at the end of a run. |
-| 6 | Reviewer | المراجع | Line level annotations with severity, automated checks first, approve or request changes. Approval binds to the exact reviewed version. |
+| 6 | Reviewer | المراجع | Line level annotations with severity, automated checks first including landing page UI quality checks (contrast, headings, alt text, labels, RTL), approve or request changes. Approval binds to the exact reviewed version. |
 | 7 | Accountant | المحاسب | Token and cost budgets with hard stops, context packs with a drop report, and a deterministic ledger that reconciles with recorded calls. |
-| 8 | Hands | الإيدين | Sandbox execution: scaffolds projects, runs builds and tests, generates typed CLI wrappers from OpenAPI documents, and refuses mutating commands without approval. |
+| 8 | Hands | الإيدين | Sandbox execution: scaffolds projects, runs builds and tests, generates typed CLI wrappers from OpenAPI documents, calls configured MCP tools, and refuses mutating commands and mutating MCP tools without approval. |
 | 9 | Supervisor | المشرف | Runs workers in parallel, each in an isolated directory, with retries, file diffs, and a merge gate that requires reviewer approval and passing tests. |
 | 10 | Remote | الريموت | The web control room: start goals, watch live status and logs, inspect artifacts, approve or reject exact actions, pause, resume, cancel, and see cost. |
 
@@ -202,6 +202,10 @@ web/                 Chat, account, and admin panels (vanilla HTML, CSS, JS)
 team/
   models.py          Tasks, agent contracts, deterministic token estimation
   providers.py       Ollama detection, OpenAI compatible provider, template fallback
+  mcp.py             MCP stdio JSON-RPC client, registry, approval classification
+  research.py        Live research adapter: Agent-Reach, MCP search, abstention
+  quality.py         Design token and landing page UI quality checks
+  integrations.py    Admin integration status with honest setup hints
   plans.py           Plan definitions, feature gates, quota checks
   auth.py            Password hashing and session tokens
   store.py           SQLite state, versioned artifacts, approvals, ledger, audit
@@ -260,6 +264,14 @@ stored in the database, logs, or artifacts. API keys are never printed.
 | `TEAM_OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Ollama address for auto detection. |
 | `TEAM_OLLAMA_DISABLE` | empty | Set to `1` to skip Ollama auto detection. |
 | `TEAM_MODEL_MODE` | empty | Set to `template` to force template mode. |
+| `TEAM_MCP_SERVERS` | empty | MCP servers as JSON. See Integrations. |
+| `TEAM_MCP_CONFIG` | empty | Path to a JSON file with MCP servers. |
+| `TEAM_MCP_TIMEOUT_S` | `20` | MCP call timeout in seconds. |
+| `TEAM_AGENT_REACH_ENABLE` | empty | Set to `1` to allow Agent-Reach live research. |
+| `TEAM_AGENT_REACH_CMD` | `agent-reach` | Agent-Reach command name or path. |
+| `TEAM_AGENT_REACH_ARGS` | `["search", "{query}", "--json"]` | JSON argument template with `{query}`. |
+| `TEAM_RESEARCH_TIMEOUT_S` | `60` | Live research timeout in seconds. |
+| `TEAM_HYPERFRAMES_CMD` | `hyperframes` | Hyperframes command to detect, reported only. |
 
 ### Connect a real model
 
@@ -311,6 +323,113 @@ and is labelled an estimate in the ledger when it is not. Local Ollama
 costs 0. A hosted endpoint costs the recorded tokens times
 `TEAM_MODEL_COST_PER_1K`.
 
+## Integrations: researched tools, adopted versus studied
+
+The ten roles came from researching high star agent tools on GitHub. A
+second research pass compared the best related tools. Star counts show
+spread, not quality, so each candidate was judged on fit for this
+Python standard library product, license clarity, and whether it can
+run as an optional external tool the operator installs. No code is
+copied or vendored from any of these repositories. Patterns are
+reimplemented originally, and external tools are detected and used
+only when the operator installed and configured them.
+
+Actually used now:
+
+- **MCP tool layer** (pattern from modelcontextprotocol). An original
+  stdio JSON-RPC client: configure servers, list tools, call tools.
+  Hands and Researcher can call configured tools through the same
+  permission and approval model as everything else. Read only tools
+  run directly. Mutating tools, including unknown tools, need approval
+  bound to the exact server, tool, and arguments. The admin panel
+  shows each server name, tool count, and status, never commands,
+  arguments, or env values.
+- **Live research** (pattern from Agent-Reach and last30days). When
+  the operator installed Agent-Reach and enabled it, the Researcher
+  uses it read only for public web research with sources and
+  citations. Otherwise a configured read only MCP search tool is
+  used. Otherwise the Researcher abstains honestly. LinkedIn is
+  refused, cookies and logged in platform access are refused, and
+  blocked domains are dropped from results. The research card shows
+  source links when sources exist.
+- **Design and review quality checks** (patterns from
+  ui-ux-pro-max-skill and impeccable, plus awesome-design-md tokens).
+  The Designer validates its tokens: WCAG contrast ratios for every
+  text pair, spacing scale on a 4px grid, type scale with a 16px
+  base floor, and the no purple rule, written to design_checks.json.
+  The Reviewer runs concrete checks on the produced landing page:
+  contrast, exactly one h1, heading order, image alt text, button and
+  link labels, Arabic RTL direction, title, and viewport. Blocking
+  findings fail a named check and block approval with specific fixes.
+
+Detected only, honestly labelled:
+
+- **Hyperframes** (HeyGen) is detected in the admin integrations
+  section and in the video job record, but rendering still runs
+  through the ffmpeg pipeline. A clean adapter needs a Node project
+  scaffold and render dependencies, which would break the standard
+  library only rule, so it stays roadmap until it can be an optional
+  external renderer behind detection, like Blender.
+
+Studied only, and why:
+
+- **n8n** is a strong automation and integrations platform, but its
+  license is restricted (fair code, not plain open source), so it is
+  not embedded or depended on. It can still sit next to this system
+  as the operator's own automation layer.
+- **AutoGen** was archived by Microsoft and is no longer maintained,
+  so new work does not start there.
+- **CrewAI and LangGraph** are capable agent frameworks, and
+  LlamaIndex is strong for document work, but this product already
+  has its own task graph engine, approval gate, and ledger. Replacing
+  the engine would add heavy dependencies without a product gain.
+  Their patterns (role based agents, explicit state graphs, human in
+  the loop checkpoints) informed the design.
+- **context-mode** inspired the Accountant context packs, but its
+  repository license is unclear on GitHub, so nothing is taken from
+  it beyond the role idea, reimplemented originally.
+- **browser-use, chrome-devtools-mcp, open-code-review, stitch-skills,
+  and astryx** are good candidates through the MCP layer or as
+  future optional adapters, each behind license and security review
+  and a real trial before adoption.
+
+### Configure MCP servers
+
+Set `TEAM_MCP_SERVERS` to JSON, or `TEAM_MCP_CONFIG` to a JSON file
+path. Shape, on Windows PowerShell:
+
+```powershell
+$env:TEAM_MCP_SERVERS = '{"servers":{"search":{"command":"npx","args":["-y","your-mcp-search-server"],"env":{"SEARCH_API_KEY":"your-key"}}}}'
+py run.py
+```
+
+Per server you can also set `cwd`, `read_only_tools`, and
+`mutating_tools` to classify tools explicitly. Env values may hold
+secrets: they go only to that server process, are redacted from
+errors and results, and never appear in logs, artifacts, the ledger,
+or the admin panel. `TEAM_MCP_TIMEOUT_S` sets the call timeout
+(default 20 seconds). With nothing configured, the admin panel says
+so plainly and the team runs without MCP tools.
+
+### Enable live research with Agent-Reach
+
+Install Agent-Reach by its own instructions, then enable it
+explicitly. On Windows PowerShell:
+
+```powershell
+$env:TEAM_AGENT_REACH_ENABLE = "1"
+py run.py
+```
+
+Optional: `TEAM_AGENT_REACH_CMD` when the command is not
+`agent-reach` on PATH, and `TEAM_AGENT_REACH_ARGS` as a JSON list
+with a `{query}` placeholder when your installed version needs
+different arguments, for example `'["search","{query}","--json"]'`.
+Arguments asking for cookies, login, or LinkedIn are refused by the
+system. Without Agent-Reach, configure an MCP search server instead,
+or the Researcher keeps abstaining without provided sources.
+
+
 ## Approval and security model
 
 - Read only and sandbox actions run under policy. Mutating, external,
@@ -351,7 +470,8 @@ Base URL: `http://127.0.0.1:8765`
 | GET | `/api/auth/me` | Current user, plan, and setup state |
 | GET | `/api/account` | Own plan, usage, remaining quota, history, plans |
 | POST | `/api/upgrade-request` | Ask the admin for a plan upgrade |
-| GET | `/api/admin/overview` | Admin totals, revenue estimate, recent run metadata |
+| GET | `/api/admin/overview` | Admin totals, revenue estimate, recent run metadata, integrations |
+| GET | `/api/admin/integrations` | Model, MCP servers, research, ffmpeg, Blender, Hyperframes status |
 | GET | `/api/admin/users` | Admin user list with usage |
 | POST | `/api/admin/users/{id}/plan` | Admin assigns a plan |
 | POST | `/api/admin/plans/{code}` | Admin edits a plan |
@@ -399,7 +519,14 @@ to labelled templates when the endpoint is down, Ollama model selection
 and env priority, no API key leakage in artifacts, ledger, or events,
 account setup, registration, login, role gating, password hashing, plan
 quota and feature gates with the Arabic upgrade message, admin plan
-assignment, and run ownership between users.
+assignment, run ownership between users, a fake MCP stdio server proving
+tool listing and calling, mutating tool approval with exact payload
+binding, timeout and error handling, and no secret leakage, live
+research through a fake Agent-Reach CLI and through an MCP search tool
+with LinkedIn sources dropped, abstention when no research source is
+configured, design token and landing page quality checks that flag a
+failing page and pass a good one, reviewer blocking on UI findings, and
+the admin integrations endpoint.
 
 ## Acceptance scenario
 
@@ -440,9 +567,11 @@ product and verifies, with checks printed as JSON:
   the admin revenue figure is an estimate from prices and active users.
 - Without a reachable model the app runs in labelled template mode.
   Template output is structured and honest, and it is not model quality.
-- Research works from provided sources and fixtures, and abstains
-  without them. A live web research adapter with allowlisted fetching is
-  on the roadmap, not in this version.
+- Live research needs an operator installed source: Agent-Reach
+  enabled explicitly, or a configured read only MCP search tool.
+  Without one, the Researcher works from provided sources and abstains
+  otherwise. Public sources only, no LinkedIn, no cookies, no logged
+  in access. Research quality depends on the configured source.
 - The priority plan feature is a plan flag today. Runs are not queued by
   priority yet. Artifact retention days are policy values, automatic
   deletion is not implemented yet.
@@ -460,13 +589,15 @@ product and verifies, with checks printed as JSON:
 
 1. Real payment processing with webhooks, plus email verification and
    password reset.
-2. Live research adapter with allowlisted fetching, caching, and robots
-   respect.
+2. Research caching and source quality scoring on top of the live
+   research adapter.
 3. Git worktree isolation for Supervisor workers and diff review in the UI.
 4. Silence removal, audio normalization, and more export presets.
 5. Agent evaluation suite with scored golden cases in Arabic and English.
 6. Optional adapters for external tools, each behind license and security
-   review, with the system still running without any of them.
+   review, with the system still running without any of them. First
+   candidate: Hyperframes as an optional external video renderer
+   behind detection, next to the ffmpeg pipeline.
 7. Packaging: signed releases and a one line installer.
 
 ## License

@@ -1,16 +1,20 @@
 import json
+import os
 import shutil
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.request
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from team.agents import build_agents
+from team.mcp import MCPError, MCPRegistry
 from team.models import ApprovalRequired, PermissionError_, Task, payload_hash
+from team.quality import blocking, check_landing_html, check_tokens, contrast_ratio
 from team.providers import (MockProvider, OpenAICompatibleProvider,
                             TemplateProvider, detect_ollama, get_provider)
 from team.runtime import Orchestrator, RunContext
@@ -885,6 +889,283 @@ class TestAccountsPlans(TeamTestCase):
             port, "GET", f"/api/runs/{data['run_id']}", cookie=other_cookie)
         self.assertEqual(status, 404)
 
+
+
+FAKE_MCP_SERVER = '''
+import json
+import os
+import sys
+import time
+
+TOOLS = [
+    {"name": "search_web", "description": "Search the public web",
+     "inputSchema": {"type": "object",
+                     "properties": {"query": {"type": "string"}},
+                     "required": ["query"]},
+     "annotations": {"readOnlyHint": True}},
+    {"name": "create_note", "description": "Create a note",
+     "inputSchema": {"type": "object",
+                     "properties": {"title": {"type": "string"}}}},
+    {"name": "slow_tool", "description": "A slow read tool",
+     "inputSchema": {"type": "object", "properties": {}},
+     "annotations": {"readOnlyHint": True}},
+    {"name": "fail_tool", "description": "A failing read tool",
+     "inputSchema": {"type": "object", "properties": {}},
+     "annotations": {"readOnlyHint": True}},
+]
+
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        continue
+    method = msg.get("method")
+    if "id" not in msg:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": "2024-11-05", "capabilities": {},
+                  "serverInfo": {"name": "fake", "version": "1"}}
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"],
+                          "result": result}), flush=True)
+    elif method == "tools/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"],
+                          "result": {"tools": TOOLS}}), flush=True)
+    elif method == "tools/call":
+        name = (msg.get("params") or {}).get("name")
+        if name == "slow_tool":
+            time.sleep(5)
+        if name == "fail_tool":
+            print(json.dumps({"jsonrpc": "2.0", "id": msg["id"],
+                              "error": {"code": -32000,
+                                        "message": "boom with key "
+                                        + os.environ.get("FAKE_API_KEY", "")}}),
+                  flush=True)
+            continue
+        if name == "search_web":
+            payload = {"results": [
+                {"title": "Public report on launch packages",
+                 "url": "https://example.com/report",
+                 "text": "Launch packages with video convert better.",
+                 "date": "2026-12-01"},
+                {"title": "Blocked profile",
+                 "url": "https://www.linkedin.com/in/someone",
+                 "text": "must be dropped", "date": "2026-12-01"},
+            ]}
+            text = json.dumps(payload) + " key=" + os.environ.get(
+                "FAKE_API_KEY", "")
+        else:
+            text = "done " + str(name)
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "content": [{"type": "text", "text": text}],
+            "isError": False}}), flush=True)
+'''
+
+FAKE_AGENT_REACH = '''
+import json
+import sys
+
+print(json.dumps({"results": [
+    {"title": "Market note", "url": "https://example.org/market",
+     "text": "Vertical video is the most shared launch format.",
+     "date": "2026-12-02"},
+    {"title": "Blocked", "url": "https://linkedin.com/company/x",
+     "text": "must be dropped", "date": "2026-12-02"},
+]}))
+'''
+
+
+class TestIntegrations(TeamTestCase):
+    SECRET = "fake-secret-value-12345"
+
+    def _mcp_env(self, timeout="20"):
+        script = Path(self.tmp) / "fake_mcp.py"
+        script.write_text(FAKE_MCP_SERVER, encoding="utf-8")
+        config = {"servers": {"fake": {
+            "command": sys.executable, "args": [str(script)],
+            "env": {"FAKE_API_KEY": self.SECRET}}}}
+        return {"TEAM_MCP_SERVERS": json.dumps(config),
+                "TEAM_MCP_CONFIG": "", "TEAM_MCP_TIMEOUT_S": timeout,
+                "TEAM_AGENT_REACH_ENABLE": "0"}
+
+    def test_mcp_list_call_approval_timeout_error_and_no_secret(self):
+        with mock.patch.dict(os.environ, self._mcp_env(timeout="1")):
+            registry = MCPRegistry.from_env()
+            status = registry.status()
+            self.assertTrue(status["available"])
+            self.assertEqual(status["servers"][0]["name"], "fake")
+            self.assertEqual(status["servers"][0]["tool_count"], 4)
+            self.assertNotIn(self.SECRET, json.dumps(status))
+
+            ctx = self.ctx()
+            hands = self.agents["hands"]
+            result = hands.call_mcp_tool(
+                ctx, "fake", "search_web", {"query": "launch"})
+            self.assertIn("example.com/report", result["text"])
+            self.assertNotIn(self.SECRET, result["text"])
+
+            # Mutating tool refused without approval, and with an
+            # approval bound to different arguments.
+            with self.assertRaises(ApprovalRequired):
+                hands.call_mcp_tool(ctx, "fake", "create_note",
+                                    {"title": "x"})
+            payload = {"server": "fake", "tool": "create_note",
+                       "arguments": {"title": "approved title"}}
+            approval = self.store.create_approval(
+                ctx.run_id, "mcp_call", payload)
+            self.store.decide_approval(approval["id"], True)
+            with self.assertRaises(ApprovalRequired):
+                hands.call_mcp_tool(ctx, "fake", "create_note",
+                                    {"title": "edited title"},
+                                    approval_id=approval["id"])
+            done = hands.call_mcp_tool(ctx, "fake", "create_note",
+                                       {"title": "approved title"},
+                                       approval_id=approval["id"])
+            self.assertIn("done create_note", done["text"])
+
+            with self.assertRaises(MCPError) as caught:
+                hands.call_mcp_tool(ctx, "fake", "fail_tool", {})
+            self.assertNotIn(self.SECRET, str(caught.exception))
+            with self.assertRaises(MCPError) as caught:
+                hands.call_mcp_tool(ctx, "fake", "slow_tool", {})
+            self.assertIn("timed out", str(caught.exception))
+
+            events = json.dumps(self.store.list_events(ctx.run_id))
+            ledger = json.dumps(self.store.ledger_rows(ctx.run_id))
+            self.assertNotIn(self.SECRET, events)
+            self.assertNotIn(self.SECRET, ledger)
+
+    def test_mcp_unconfigured_status_is_honest(self):
+        env = {"TEAM_MCP_SERVERS": "", "TEAM_MCP_CONFIG": ""}
+        with mock.patch.dict(os.environ, env):
+            status = MCPRegistry.from_env().status()
+            self.assertFalse(status["configured"])
+            self.assertFalse(status["available"])
+            self.assertIn("TEAM_MCP_SERVERS", status["hint"])
+
+    def test_research_via_mcp_search_filters_linkedin(self):
+        with mock.patch.dict(os.environ, self._mcp_env()):
+            ctx = self.ctx()
+            out = self.agents["researcher"].run(ctx, Task(
+                id="research", title="Research", agent="researcher",
+                inputs={"goal": "launch package market",
+                        "questions": ["launch package market"],
+                        "sources": [], "live_research": True,
+                        "claims": []}))
+            self.assertEqual(len(out["sources"]), 1)
+            self.assertEqual(out["sources"][0]["url"],
+                             "https://example.com/report")
+            self.assertIn("mcp:fake/search_web", out["research_origin"])
+            self.assertEqual(out["abstentions"], [])
+
+    def test_research_via_agent_reach_and_abstention_without_source(self):
+        script = Path(self.tmp) / "fake_reach.py"
+        script.write_text(FAKE_AGENT_REACH, encoding="utf-8")
+        env = {"TEAM_MCP_SERVERS": "", "TEAM_MCP_CONFIG": "",
+               "TEAM_AGENT_REACH_ENABLE": "1",
+               "TEAM_AGENT_REACH_CMD": sys.executable,
+               "TEAM_AGENT_REACH_ARGS": json.dumps(
+                   [str(script), "{query}"])}
+        with mock.patch.dict(os.environ, env):
+            ctx = self.ctx()
+            out = self.agents["researcher"].run(ctx, Task(
+                id="research", title="Research", agent="researcher",
+                inputs={"goal": "اتجاهات إطلاق المنتجات",
+                        "questions": ["اتجاهات إطلاق المنتجات"],
+                        "sources": [], "live_research": True,
+                        "claims": []}))
+            self.assertEqual(out["research_origin"], "agent-reach")
+            self.assertEqual(len(out["sources"]), 1)
+            self.assertEqual(out["sources"][0]["url"],
+                             "https://example.org/market")
+            self.assertEqual(out["abstentions"], [])
+        env_off = {"TEAM_MCP_SERVERS": "", "TEAM_MCP_CONFIG": "",
+                   "TEAM_AGENT_REACH_ENABLE": "0"}
+        with mock.patch.dict(os.environ, env_off):
+            ctx = self.ctx()
+            out = self.agents["researcher"].run(ctx, Task(
+                id="research", title="Research", agent="researcher",
+                inputs={"goal": "unknown topic",
+                        "questions": ["unknown topic"],
+                        "sources": [], "live_research": True,
+                        "claims": []}))
+            self.assertEqual(out["sources"], [])
+            self.assertEqual(out["abstentions"], ["unknown topic"])
+            self.assertIn("No live research source", out["research_detail"])
+
+    def test_design_and_landing_quality_checks(self):
+        designer = self.agents["designer"]
+        tokens = designer.tokens("calm product")
+        self.assertEqual(blocking(check_tokens(tokens)), [])
+        self.assertGreaterEqual(
+            contrast_ratio(tokens["color"]["text"],
+                           tokens["color"]["canvas"]), 4.5)
+        bad_tokens = json.loads(json.dumps(tokens))
+        bad_tokens["color"]["text"] = "#223349"
+        bad_tokens["space"]["md"] = "15px"
+        findings = check_tokens(bad_tokens)
+        self.assertTrue(any(f["check"] == "contrast"
+                            for f in blocking(findings)))
+
+        hands = self.agents["hands"]
+        scaffold = hands.scaffold_landing(
+            Path(self.tmp) / "site", "منتج تجريبي", tokens=tokens)
+        good_html = (Path(scaffold["path"]) / "index.html").read_text(
+            encoding="utf-8")
+        self.assertEqual(blocking(check_landing_html(good_html, tokens)), [])
+
+        bad_html = """<!DOCTYPE html><html><head><title></title>
+        <style>body { background: #0a1628; color: #223349; }
+        button { background: #0e7c7b; color: #0e7c7b; }</style></head>
+        <body><h1>عنوان</h1><h3>تخطي مستوى</h3>
+        <img src="x.png"><button></button>
+        <a href="https://example.com"></a></body></html>"""
+        bad = check_landing_html(bad_html, tokens)
+        checks = {f["check"] for f in blocking(bad)}
+        self.assertTrue({"contrast", "img_alt", "control_label",
+                         "rtl_direction"} <= checks)
+        self.assertTrue(any(f["check"] == "heading_order" for f in bad))
+
+        # Reviewer blocks a bad page through the named check.
+        ctx = self.ctx()
+        out = self.agents["reviewer"].run(ctx, Task(
+            id="review", title="Review", agent="reviewer",
+            inputs={"goal": "landing", "text": "landing",
+                    "checks": {"plan_present": True},
+                    "landing_html": bad_html, "tokens": tokens}))
+        self.assertEqual(out["decision"], "request_changes")
+        self.assertIn("landing_ui_quality", out["failing_checks"])
+        self.assertTrue(out["ui_findings"])
+
+    def test_admin_integrations_endpoint(self):
+        env = {"TEAM_MCP_SERVERS": "", "TEAM_MCP_CONFIG": "",
+               "TEAM_AGENT_REACH_ENABLE": "0"}
+        with mock.patch.dict(os.environ, env):
+            server = serve("127.0.0.1", 0, self.tmp)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever,
+                                      daemon=True)
+            thread.start()
+            try:
+                cookie = self.setup_admin(port)
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/admin/integrations",
+                    headers={"Cookie": cookie})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    data = json.loads(r.read().decode("utf-8"))
+                names = {item["name"] for item in data["integrations"]}
+                self.assertTrue(
+                    {"model", "mcp", "research", "ffmpeg", "blender",
+                     "hyperframes"} <= names)
+                mcp = next(i for i in data["integrations"]
+                           if i["name"] == "mcp")
+                self.assertFalse(mcp["available"])
+                self.assertIn("TEAM_MCP_SERVERS", mcp["hint"])
+                hyper = next(i for i in data["integrations"]
+                             if i["name"] == "hyperframes")
+                self.assertTrue(hyper["detected_only"])
+            finally:
+                server.shutdown()
+                server.server_close()
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

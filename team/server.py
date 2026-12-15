@@ -12,6 +12,7 @@ from urllib.parse import quote, urlparse
 from .agents import build_agents
 from .auth import (SESSION_DAYS, hash_password, new_session_token,
                    session_token_hash, verify_password)
+from .integrations import integrations_status
 from .plans import check_run_allowed
 from .providers import model_status
 from .store import Store
@@ -228,7 +229,11 @@ def make_handler(app: App):
                 if path == "/api/admin/overview":
                     self._json(200, {**store.admin_overview(),
                                      "model": model_status(),
-                                     "agents": len(app.agents)})
+                                     "agents": len(app.agents),
+                                     "integrations":
+                                         integrations_status()})
+                elif path == "/api/admin/integrations":
+                    self._json(200, integrations_status())
                 elif path == "/api/admin/users":
                     users = []
                     for u in store.list_users():
