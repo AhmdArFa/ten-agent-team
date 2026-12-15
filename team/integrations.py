@@ -5,7 +5,9 @@ import shutil
 
 from .mcp import MCPRegistry
 from .providers import model_status
+from .reel_features import component_kit_status
 from .research import research_status
+from .websearch import enabled as web_research_enabled
 
 # Operator facing integration status for the admin panel. Detection is
 # honest: available means installed or configured and reachable where a
@@ -61,6 +63,31 @@ def integrations_status(probe_mcp: bool = True) -> dict:
          else "unavailable",
          "detail": research["detail"], "hint": research["hint"],
          "detected_only": False, "source": research.get("source", "")},
+        {"name": "docs_grounding", "label": "Docs grounding",
+         "available": web_research_enabled(),
+         "status": "available" if web_research_enabled()
+         else "unavailable",
+         "detail": "Official library docs cited at build time from "
+                   "a built in registry with live public fetch, "
+                   "deprecated APIs flagged. Context7 MCP is an "
+                   "optional upgrade, never required."
+                   if web_research_enabled() else
+                   "Live docs fetch disabled by the operator; "
+                   "registry URLs are still cited.",
+         "hint": "" if web_research_enabled() else
+         "Remove TEAM_WEB_RESEARCH_DISABLE to fetch official docs live.",
+         "detected_only": False},
+        {"name": "component_kit", "label": "Component kit",
+         "available": True, "status": "available",
+         "detail": component_kit_status()["detail"],
+         "hint": "", "detected_only": False},
+        {"name": "security_check", "label": "Safe security check",
+         "available": True, "status": "available",
+         "detail": "Bounded scan of our own generated artifacts "
+                   "only, findings proven with evidence lines, "
+                   "critical findings block approval. No external "
+                   "site is scanned or probed.",
+         "hint": "", "detected_only": False},
         _tool_entry("ffmpeg", "Built in scene renderer (ffmpeg)",
                     "ffmpeg",
                     "Install ffmpeg and restart the server from a fresh "

@@ -1474,5 +1474,88 @@ class TestElephantGoldfish(TeamTestCase):
         self.assertEqual(blind_review(bad_doc)["decision"], "block")
 
 
+class ReelFeaturesTests(unittest.TestCase):
+    def test_docs_grounding_cites_official_sources(self):
+        from team.reel_features import docs_grounding
+        out = docs_grounding(
+            "Build a React landing page with FastAPI backend",
+            {"app.jsx": "export default function App() { return null; }"},
+            live=True,
+            fetcher=lambda url, max_chars=2000: {
+                "title": "Official docs", "url": url, "text": "docs"})
+        self.assertIn("react", out["libraries"])
+        self.assertIn("fastapi", out["libraries"])
+        urls = [s["url"] for s in out["sources"]]
+        self.assertIn("https://react.dev/reference/react", urls)
+        self.assertTrue(all(s["fetched"] for s in out["sources"]))
+
+    def test_deprecated_api_detection(self):
+        from team.reel_features import docs_grounding, scan_deprecated
+        code = "class App extends React.Component {\n" \
+               "  componentWillMount() {}\n}\n" \
+               "ReactDOM.render(<App/>, root);\n"
+        warnings = scan_deprecated(code, "app.jsx")
+        self.assertGreaterEqual(len(warnings), 2)
+        self.assertTrue(all(w["evidence"] for w in warnings))
+        out = docs_grounding("React app", {"app.jsx": code}, live=False)
+        self.assertTrue(out["deprecated_warnings"])
+        self.assertEqual(out["sources"][0]["library"], "react")
+
+    def test_component_kit_composition(self):
+        from team.agents import build_agents
+        from team.reel_features import COMPONENT_KIT
+        import tempfile
+        hands = build_agents()["hands"]
+        with tempfile.TemporaryDirectory() as tmp:
+            scaffold = hands.scaffold_landing(
+                Path(tmp), "Darna Specialty Coffee",
+                goal="Darna specialty coffee landing page")
+            page = (Path(scaffold["path"]) / "index.html").read_text(
+                encoding="utf-8")
+        for name in ("hero", "benefits", "how", "price",
+                     "testimonial", "faq", "cta"):
+            self.assertIn(f'data-section="{name}"', page)
+        self.assertEqual(scaffold["components_used"],
+                         [c["name"] for c in COMPONENT_KIT])
+        self.assertTrue(scaffold["tests_passed"])
+
+    def test_security_scan_blocks_critical_with_evidence(self):
+        from team.reel_features import security_scan
+        bad = {"landing/app.js":
+               "const api_key = 'sk-live-123456789';\n"
+               "el.innerHTML = userInput;\n"}
+        out = security_scan(bad)
+        self.assertEqual(out["decision"], "block")
+        self.assertGreaterEqual(out["critical"], 2)
+        self.assertTrue(all(f["evidence"] for f in out["findings"]))
+        good = {"landing/index.html":
+                "<html><body><h1>Hi</h1></body></html>",
+                "landing/app.js":
+                "document.getElementById('x').textContent = 'ok';"}
+        self.assertEqual(security_scan(good)["decision"], "pass")
+
+    def test_security_scan_has_no_external_attack_paths(self):
+        import inspect
+        from team import reel_features
+        source = inspect.getsource(reel_features.security_scan)
+        for banned in ("urlopen", "socket", "requests.", "subprocess",
+                       "nmap", "exploit("):
+            self.assertNotIn(banned, source)
+        out = reel_features.security_scan(
+            {"a.html": "<p>hello</p>"})
+        self.assertIn("No external site was scanned", out["scope"])
+
+    def test_integrations_show_reel_features(self):
+        from team.integrations import integrations_status
+        status = integrations_status(probe_mcp=False)
+        names = {e["name"]: e for e in status["integrations"]}
+        for name in ("docs_grounding", "component_kit",
+                     "security_check"):
+            self.assertIn(name, names)
+        self.assertTrue(names["component_kit"]["available"])
+        self.assertTrue(names["security_check"]["available"])
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

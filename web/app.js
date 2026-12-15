@@ -127,6 +127,9 @@ const STRINGS = {
     cardBrand: "هوية البراند", cardContent: "حزمة المحتوى",
     cardMarketing: "ذكاء التسويق", cardVariants: "بدائل إبداعية",
     cardQuality: "درجة الجودة", cardNext: "الخطوات الجاية",
+    cardDocs: "تأريض الوثائق", cardSecurity: "فحص الأمان",
+    docsWarnings: "تحذيرات واجهات قديمة", securityPass: "عدى: مفيش نتائج خطيرة في مخرجاتنا.",
+    securityBlock: "اتحظر: نتائج أمان خطيرة في المخرجات.",
     qualityLine: (score, max) => `الجودة ${score} من ${max}`,
     upgradeSent: "وصل طلب الترقية للإدارة.",
   },
@@ -227,6 +230,10 @@ const STRINGS = {
     cardMarketing: "Marketing intelligence",
     cardVariants: "Creative variants", cardQuality: "Quality score",
     cardNext: "Next actions",
+    cardDocs: "Docs grounding", cardSecurity: "Security check",
+    docsWarnings: "Deprecated API warnings",
+    securityPass: "Passed: no critical findings in our generated output.",
+    securityBlock: "Blocked: critical security findings in generated output.",
     qualityLine: (score, max) => `Quality ${score} of ${max}`,
     upgradeSent: "Upgrade request sent to the admin.",
   },
@@ -572,6 +579,32 @@ async function renderResultCards(data) {
         `<p class="muted">${esc((pack.risks || []).join(" "))}</p>` +
         fileLinks(aiArt)));
     } catch (e) { /* files card still links the pack */ }
+  }
+
+  const docsArt = byName("docs_grounding.json");
+  if (docsArt) {
+    try {
+      const docs = JSON.parse(await artifactText(docsArt));
+      let body = `<ul class="list">${(docs.sources || []).map((src) =>
+        `<li><span><a href="${esc(src.url)}" target="_blank" rel="noopener noreferrer">${esc(src.title || src.label)}</a></span><span>${esc(src.library)}</span></li>`).join("")}</ul>`;
+      if ((docs.deprecated_warnings || []).length) {
+        body += `<p><strong>${esc(s.docsWarnings)}:</strong></p><ul class="list">${docs.deprecated_warnings.map((w) =>
+          `<li><span>${esc(w.message)} ${esc(w.fix)}</span></li>`).join("")}</ul>`;
+      }
+      cards.push(resultCard(s.cardDocs, body + fileLinks(docsArt)));
+    } catch (e) { /* files card still links it */ }
+  }
+
+  const securityArt = byName("security_check.json");
+  if (securityArt) {
+    try {
+      const sec = JSON.parse(await artifactText(securityArt));
+      let body = `<p><strong>${esc(sec.decision === "pass" ? s.securityPass : s.securityBlock)}</strong></p>`;
+      body += `<ul class="list">${(sec.findings || []).map((f) =>
+        `<li><span>${esc(f.severity)}: ${esc(f.message)}</span><span>${esc(f.source)}:${esc(f.line)}</span></li>`).join("")}</ul>`;
+      body += `<p class="muted">${esc(sec.scope || "")}</p>`;
+      cards.push(resultCard(s.cardSecurity, body + fileLinks(securityArt)));
+    } catch (e) { /* files card still links it */ }
   }
 
   if (artifacts.length) {

@@ -395,6 +395,40 @@ Actually used now:
   link labels, Arabic RTL direction, title, and viewport. Blocking
   findings fail a named check and block approval with specific fixes.
 
+- **Docs grounding** (Context7 pattern). When a goal involves code or
+  libraries, Hands cites current official documentation from a built
+  in registry of verified official URLs (React, Next.js, Tailwind,
+  Vue, Angular, FastAPI, Django, Flask, Python, Node.js, FFmpeg,
+  Blender, Ollama), fetched live through the public fetch tool when
+  the network allows, and flags deprecated APIs in generated code
+  with evidence lines and replacements, written to
+  docs_grounding.json and shown in a Docs grounding result card. A
+  Context7 MCP server can be configured through TEAM_MCP_SERVERS as
+  an optional upgrade; it is never required and no key is needed for
+  the built in path.
+- **Component kit** (21st MCP pattern). An original built in kit of
+  landing components (hero, benefits, how it works, pricing,
+  testimonial, FAQ, call to action, footer) that Designer tokens and
+  Hands compose into every landing page, recorded in the scaffold
+  output. External component libraries connect optionally through
+  configured MCP tools. Component sites are never scraped and no
+  components are copied.
+- **Safe security check** (Strix pattern, bounded). The Reviewer
+  scans only our own generated artifacts and local preview for XSS
+  patterns, exposed secret patterns, unsafe HTML, form risks,
+  mixed content, and dependency risks, proving each finding with an
+  evidence line from the artifact, written to security_check.json
+  and shown in a Security check result card. Critical findings block
+  approval. No external site is ever scanned, probed, or exploited;
+  scanning any external site would require explicit owner approval
+  and is out of scope.
+- **Agent Skills** from the reel is already present as the staged
+  agent pipeline itself: specification, design brief, blind review,
+  build, test, and review stages with specialist agents and gates,
+  including the Elephant-Goldfish design gate. **Graphify** is an
+  existing standing tool for codebase knowledge graphs next to this
+  product; it is not vendored here.
+
 Detected only, honestly labelled:
 
 - **Hyperframes** (HeyGen) is detected in the admin integrations

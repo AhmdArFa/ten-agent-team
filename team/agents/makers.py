@@ -12,6 +12,7 @@ from ..models import (AgentContract, ApprovalRequired, Task, goal_language,
 from ..ai_features import build_ai_features, pack_markdown
 from ..quality import (NO_PLACEHOLDER_RULE, blocking, check_tokens,
                        find_placeholders, sanitize_copy)
+from ..reel_features import COMPONENT_KIT, docs_grounding
 from ..runtime import BaseAgent, run_sandboxed
 
 
@@ -946,6 +947,15 @@ class Hands(BaseAgent):
                        "to your door."),
             "badge": "الأكثر طلبا" if arabic else "Best seller",
             "weight": "250 جرام" if arabic else "250g",
+            "testimonial_h": "عملاؤنا بيقولوا إيه" if arabic
+            else "What customers say",
+            "testimonial": (
+                "أفضل تجربة شراء جربتها، الجودة ثابتة والتوصيل سريع، "
+                "وبقيت بطلب كل شهر." if arabic else
+                "The best buying experience I have had. Consistent "
+                "quality, fast delivery, and I now order every month."),
+            "testimonial_by": "عميلة من القاهرة" if arabic
+            else "A customer in Cairo",
         }
         esc = html.escape
         benefit_cards = "\n".join(
@@ -1023,6 +1033,10 @@ class Hands(BaseAgent):
             f"summary {{ cursor: pointer; font-weight: 700; font-size: 17px; }}\n"
             f"details p {{ color: {muted}; margin: 8px 0 0; }}\n"
             f".cta-final {{ text-align: center; }}\n"
+            f".testimonial {{ margin: 0; font-size: 20px; }}\n"
+            f".testimonial p {{ margin: 0 0 12px; }}\n"
+            f".testimonial cite {{ color: {muted}; font-style: normal; "
+            f"font-size: 16px; }}\n"
             f"footer {{ color: {muted}; font-size: 14px; text-align: center; "
             f"padding: 12px 0 4px; }}\n")
         page = f"""<!DOCTYPE html>
@@ -1073,6 +1087,11 @@ class Hands(BaseAgent):
 <span class="offer">{esc(offer)}</span></div>
 <button id="cta-price" type="button">{esc(cta_text)}</button>
 </section>
+<section data-section="testimonial" data-component="testimonial">
+<h2>{esc(labels['testimonial_h'])}</h2>
+<blockquote class="testimonial"><p>{esc(labels['testimonial'])}</p>
+<cite>{esc(labels['testimonial_by'])}</cite></blockquote>
+</section>
 <section data-section="faq">
 <h2>{esc(labels['faq'])}</h2>
 {faq_items}
@@ -1104,7 +1123,7 @@ class Hands(BaseAgent):
             "html = Path('index.html').read_text(encoding='utf-8')\n"
             "css = Path('style.css').read_text(encoding='utf-8')\n"
             "assert '<h1>' in html, 'missing heading'\n"
-            "for section in ('hero', 'benefits', 'how', 'price', 'faq', 'cta'):\n"
+            "for section in ('hero', 'benefits', 'how', 'price', 'testimonial', 'faq', 'cta'):\n"
             "    assert f'data-section=\"{section}\"' in html, section\n"
             "assert 'class=\"benefit\"' in html, 'missing benefits'\n"
             "assert '<footer>' in html, 'missing footer'\n"
@@ -1124,8 +1143,10 @@ class Hands(BaseAgent):
                          "price": price, "offer": offer,
                          "benefits": benefits, "how": how,
                          "faq": [list(pair) for pair in faq]},
-                "sections": ["hero", "benefits", "how", "price", "faq",
-                             "cta", "footer"],
+                "sections": ["hero", "benefits", "how", "price",
+                             "testimonial", "faq", "cta", "footer"],
+                "components_used": [c["name"] for c in COMPONENT_KIT],
+                "component_source": "built in original component kit",
                 "lang": lang, "dir": direction,
                 "colors": {"canvas": canvas, "surface": surface,
                            "text": text_color, "muted": muted,
@@ -1354,6 +1375,27 @@ class Hands(BaseAgent):
         if wrapper:
             ctx.artifact(self.contract.name, "generated_wrapper.py",
                          wrapper["module"], {"inputs": ["openapi fixture"]})
+        # Docs grounding, Context7 pattern: cite current official
+        # docs for libraries in the goal or generated code, and flag
+        # deprecated APIs before the reviewer ever sees the output.
+        code_texts = {}
+        for name in ("index.html", "app.js"):
+            p = Path(scaffold["path"]) / name
+            if p.exists():
+                code_texts[f"landing/{name}"] = p.read_text(
+                    encoding="utf-8")
+        if wrapper:
+            code_texts["generated_wrapper.py"] = wrapper["module"]
+        goal_text = task.inputs.get("goal", "") or \
+            task.inputs.get("brief", "")
+        docs = docs_grounding(
+            goal_text, code_texts,
+            live=bool(task.inputs.get("live_docs", True)))
+        docs_art = ctx.artifact(
+            self.contract.name, "docs_grounding.json", docs,
+            {"inputs": ["goal", "generated code"],
+             "tools": ["public docs fetch"],
+             "method": "context7-pattern"})
         mcp_result = None
         if task.inputs.get("mcp_call"):
             call = task.inputs["mcp_call"]
@@ -1364,6 +1406,8 @@ class Hands(BaseAgent):
             ctx.artifact(self.contract.name, "mcp_result.json", mcp_result,
                          {"inputs": ["mcp_call"], "tools": ["mcp"]})
         return {"scaffold": scaffold, "wrapper": wrapper,
+                "docs_grounding": docs,
+                "docs_artifact": docs_art["id"],
                 "mcp_result": mcp_result,
                 "landing_artifact": art["id"], "mode": copy_mode,
                 "acceptance_passed": scaffold["tests_passed"]}

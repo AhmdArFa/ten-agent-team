@@ -9,6 +9,7 @@ from ..elephant_goldfish import (blind_review, build_design_brief,
                                  fix_design_brief)
 from ..quality import (NO_PLACEHOLDER_RULE, blocking,
                        check_landing_html, sanitize_copy)
+from ..reel_features import security_scan
 from ..runtime import BaseAgent
 
 
@@ -521,11 +522,54 @@ class Reviewer(BaseAgent):
         if landing_html:
             ui_findings = check_landing_html(landing_html, design_tokens)
             checks["landing_ui_quality"] = not blocking(ui_findings)
+        # Safe security check, Strix pattern bounded to our own
+        # generated artifacts. Critical findings block approval.
+        # Nothing external is scanned, probed, or exploited.
+        scan_inputs = {}
+        if landing_html:
+            scan_inputs["landing/index.html"] = landing_html
+        if "build" in deps:
+            scaffold_path = (deps["build"].get("scaffold") or {}).get("path")
+            if scaffold_path:
+                from pathlib import Path
+                for name in ("app.js",):
+                    p = Path(scaffold_path) / name
+                    if p.exists():
+                        scan_inputs[f"landing/{name}"] = p.read_text(
+                            encoding="utf-8")
+            wrapper = deps["build"].get("wrapper") or {}
+            if wrapper.get("module"):
+                scan_inputs["generated_wrapper.py"] = wrapper["module"]
+            docs = deps["build"].get("docs_grounding") or {}
+            if docs:
+                checks["docs_grounding_present"] = bool(
+                    docs.get("sources"))
+                checks["no_deprecated_apis"] = not any(
+                    w.get("severity") == "high"
+                    for w in docs.get("deprecated_warnings") or [])
+        if task.inputs.get("security_artifacts"):
+            scan_inputs.update(task.inputs["security_artifacts"])
+        security = security_scan(scan_inputs) if scan_inputs else {
+            "findings": [], "critical": 0, "decision": "pass",
+            "scope": "No generated artifacts to scan in this run.",
+            "method": "bounded artifact scan"}
+        if scan_inputs:
+            checks["security_no_critical"] = security["critical"] == 0
         from ..models import payload_hash
         version_hash = task.inputs.get("version_hash") or payload_hash(text)
         result = self.review(text, checks, version_hash,
                              task.inputs.get("reviewed_hash"))
         result["ui_findings"] = ui_findings
+        result["security"] = security
+        for finding in security["findings"]:
+            if finding["severity"] in ("critical", "high"):
+                result["annotations"].append({
+                    "line": finding["line"],
+                    "severity": finding["severity"],
+                    "message": f"Security check {finding['check']}: "
+                               f"{finding['message']}",
+                    "excerpt": finding["evidence"],
+                    "suggested_fix": finding["fix"]})
         for finding in blocking(ui_findings):
             result["annotations"].append({
                 "line": 0, "severity": finding["severity"],
@@ -578,6 +622,11 @@ class Reviewer(BaseAgent):
             self.contract.name, "review_notes.md", notes,
             {"inputs": ["review_record.json"], "tools": ["model"],
              "mode": generated["mode"], "model": generated["model"]})
+        security_art = ctx.artifact(
+            self.contract.name, "security_check.json", security,
+            {"inputs": ["generated artifacts only"],
+             "tools": ["checks_run"], "method": "bounded-strix-pattern"})
+        result["security_artifact"] = security_art["id"]
         result["review_artifact"] = art["id"]
         result["review_notes_artifact"] = notes_art["id"]
         result["acceptance_passed"] = True

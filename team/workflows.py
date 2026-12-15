@@ -141,7 +141,8 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
     maker_ids = []
     if "hands" in routed:
         hands_inputs = {"title": constraints.get("title", goal),
-                        "brief": goal, "goal": goal}
+                        "brief": goal, "goal": goal,
+                        "live_docs": constraints.get("live_docs", True)}
         if constraints.get("openapi"):
             hands_inputs["openapi"] = constraints["openapi"]
         tasks.append(Task(
@@ -315,7 +316,7 @@ def run_acceptance(store, budget_tokens: int = 200000, provider=None,
                       agent="hands",
                       inputs={"title": "Darna Specialty Coffee", "goal": goal,
                               "accent": design_out["tokens"]["color"]["accent"],
-                              "openapi": openapi})
+                              "openapi": openapi, "live_docs": False})
     hands_out = agents["hands"].run(ctx, hands_task)
     store.save_task(run_id, hands_task)
 
@@ -449,6 +450,13 @@ def run_acceptance(store, budget_tokens: int = 200000, provider=None,
             repaired_review["decision"] == "pass",
         "blind_recheck_passes_before_build":
             recheck_out["decision"] == "pass",
+        "docs_grounding_cited": bool(
+            (hands_out.get("docs_grounding") or {}).get("sources")),
+        "component_kit_composed": bool(
+            "testimonial" in hands_out["scaffold"]["sections"]
+            and hands_out["scaffold"].get("components_used")),
+        "security_check_passes": bool(
+            (review_out.get("security") or {}).get("decision") == "pass"),
     }
     passed = all(checks.values())
     status = "done" if passed else "failed"
