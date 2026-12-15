@@ -221,6 +221,10 @@ class Orchestrator:
                                 for d in by_id[tid].deps)]
                 for t in ready:
                     pending.discard(t.id)
+                    # Dependency outputs travel with the task so downstream
+                    # agents act on real results, not guesses.
+                    t.inputs["_deps"] = {
+                        d: by_id[d].output for d in t.deps}
                     futures[pool.submit(self._run_one, t)] = t
                 if not futures:
                     if pending:

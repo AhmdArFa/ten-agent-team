@@ -125,8 +125,19 @@ class Supervisor(BaseAgent):
         ]
         workers = self.run_parallel(base, jobs)
         diff = self.diffs(workers)
-        review_approved = bool(task.inputs.get("review_approved"))
-        tests_passed = bool(task.inputs.get("tests_passed", True))
+        deps = task.inputs.get("_deps") or {}
+        if "review_approved" in task.inputs:
+            review_approved = bool(task.inputs["review_approved"])
+        else:
+            review_approved = (
+                (deps.get("review") or {}).get("decision") == "approved")
+        if "tests_passed" in task.inputs:
+            tests_passed = bool(task.inputs["tests_passed"])
+        elif "build" in deps:
+            tests_passed = bool(
+                (deps["build"].get("scaffold") or {}).get("tests_passed"))
+        else:
+            tests_passed = True
         chosen = next((w for w in workers if w["status"] == "done"), workers[0])
         merge = self.merge(base, chosen, review_approved, tests_passed)
         blocked_merge = self.merge(base, chosen, False, tests_passed)
@@ -151,7 +162,8 @@ class Remote(BaseAgent):
     contract = AgentContract(
         name="remote", role_ar="الريموت", role_en="Remote",
         skills=["web_control", "live_events", "approve_reject", "pause_cancel"],
-        allowed_tools=["approval_decide", "run_control", "event_stream"],
+        allowed_tools=["approval_decide", "run_control", "event_stream",
+                       "artifact_write"],
         permission_scope="owner control actions, every action audit logged",
         input_schema={"action": "str", "approval_id": "str"},
         output_schema={"result": "dict"},
@@ -193,6 +205,24 @@ class Remote(BaseAgent):
         elif action in ("pause", "resume", "cancel"):
             result = self.control(ctx, action)
         else:
-            result = {"run_id": ctx.run_id,
-                      "events": len(ctx.store.list_events(ctx.run_id))}
+            run = ctx.store.get_run(ctx.run_id) or {}
+            result = {
+                "run_id": ctx.run_id,
+                "control_surface": "web control room",
+                "run_status_at_record": run.get("status", "unknown"),
+                "events": len(ctx.store.list_events(ctx.run_id)),
+                "tasks": [
+                    {"id": t["id"], "agent": t["agent"], "status": t["status"]}
+                    for t in ctx.store.list_tasks(ctx.run_id)],
+                "approvals": [
+                    {"id": a["id"], "action": a["action"], "status": a["status"]}
+                    for a in ctx.store.list_approvals(ctx.run_id)],
+                "note": "Owner controls this run from the web control room: "
+                        "approve, reject, pause, resume, cancel. Every "
+                        "action is audit logged.",
+            }
+            self.use_tool("artifact_write")
+            art = ctx.artifact(self.contract.name, "remote_control.json",
+                               result, {"tools": ["event_stream"]})
+            result["remote_artifact"] = art["id"]
         return {"result": result, "acceptance_passed": True}

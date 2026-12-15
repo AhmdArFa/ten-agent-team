@@ -232,7 +232,19 @@ class Reviewer(BaseAgent):
     def run(self, ctx, task: Task) -> dict:
         self.use_tool("checks_run")
         text = task.inputs.get("text", "")
-        checks = task.inputs.get("checks", {})
+        checks = dict(task.inputs.get("checks", {}))
+        deps = task.inputs.get("_deps") or {}
+        if "build" in deps:
+            checks["landing_tests_passed"] = bool(
+                (deps["build"].get("scaffold") or {}).get("tests_passed"))
+        if "video" in deps:
+            checks["video_done_or_honest"] = bool(deps["video"].get("job"))
+        if "scene3d" in deps:
+            checks["scene_script_and_manifest"] = bool(
+                deps["scene3d"].get("manifest"))
+        if "research" in deps:
+            checks["research_brief_present"] = bool(
+                deps["research"].get("brief_artifact"))
         from ..models import payload_hash
         version_hash = task.inputs.get("version_hash") or payload_hash(text)
         result = self.review(text, checks, version_hash,

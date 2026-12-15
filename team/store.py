@@ -192,8 +192,29 @@ class Store:
         for r in rows:
             d = dict(r)
             d["provenance"] = json.loads(d["provenance"])
+            p = Path(d["path"])
+            d["size"] = p.stat().st_size if p.exists() else 0
+            d["view_url"] = f"/api/artifacts/{d['id']}/view"
+            d["download_url"] = f"/api/artifacts/{d['id']}/download"
             out.append(d)
         return out
+
+    def artifact_file(self, artifact_id: str):
+        """Artifact row plus its on-disk path, for view and download."""
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT * FROM artifacts WHERE id=?", (artifact_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["provenance"] = json.loads(d["provenance"])
+        p = Path(d["path"])
+        d["exists"] = p.exists()
+        d["size"] = p.stat().st_size if p.exists() else 0
+        return d
+
+    def run_output_dir(self, run_id: str) -> str:
+        return str(self.artifacts_dir / run_id)
 
     def read_artifact(self, artifact_id: str):
         with self._conn() as c:

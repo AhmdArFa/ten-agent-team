@@ -15,7 +15,7 @@ from team.providers import MockProvider
 from team.runtime import Orchestrator, RunContext
 from team.server import serve
 from team.store import Store
-from team.workflows import load_fixture, run_acceptance, run_goal
+from team.workflows import load_fixture, route_goal, run_acceptance, run_goal
 
 
 class TeamTestCase(unittest.TestCase):
@@ -258,6 +258,44 @@ class TestWorkflows(TeamTestCase):
         self.assertIn("DESIGN.md", names)
         self.assertGreater(result["ledger"]["total_tokens"], 0)
 
+    def test_arabic_launch_goal_routes_to_all_ten(self):
+        goal = ("ابن حزمة إطلاق صغيرة لمنتج تجريبي: خطة ومواصفة، بحث بمصادر، "
+                "نظام تصميم، صفحة هبوط باختبارات، فيديو عمودي بترجمة، "
+                "سكربت مشهد ثلاثي الأبعاد، ومراجعة وتكلفة")
+        routing = route_goal(goal)
+        self.assertEqual(len(routing["agents"]), 10, routing)
+        result = run_goal(self.store, goal, provider=MockProvider())
+        self.assertEqual(result["status"], "done", result["summary"])
+        tasks = self.store.list_tasks(result["run_id"])
+        self.assertEqual({t["agent"] for t in tasks},
+                         set(self.agents.keys()))
+        self.assertTrue(all(t["status"] == "done" for t in tasks))
+        by_agent = {}
+        for art in result["artifacts"]:
+            by_agent.setdefault(art["agent"], set()).add(art["name"])
+        self.assertIn("video_job.json", by_agent["video_editor"])
+        self.assertIn("scene.py", by_agent["artist_3d"])
+        self.assertIn("scene_manifest.json", by_agent["artist_3d"])
+        self.assertIn("landing/index.html", by_agent["hands"])
+        self.assertIn("supervisor_report.json", by_agent["supervisor"])
+        self.assertIn("remote_control.json", by_agent["remote"])
+        for art in result["artifacts"]:
+            self.assertTrue(art["view_url"].endswith("/view"))
+            self.assertTrue(art["download_url"].endswith("/download"))
+            self.assertGreater(art["size"], 0)
+
+    def test_research_only_goal_skips_makers(self):
+        goal = "ابحث فقط عن اتجاهات السوق وقدم بحث بمصادر موثقة"
+        routing = route_goal(goal)
+        for agent in ("video_editor", "artist_3d", "hands", "supervisor",
+                      "remote"):
+            self.assertNotIn(agent, routing["agents"])
+        result = run_goal(self.store, goal, provider=MockProvider())
+        self.assertEqual(result["status"], "done")
+        ran = {t["agent"] for t in self.store.list_tasks(result["run_id"])}
+        self.assertNotIn("video_editor", ran)
+        self.assertNotIn("artist_3d", ran)
+
     def test_acceptance_scenario(self):
         result = run_acceptance(self.store, provider=MockProvider())
         self.assertTrue(result["passed"], json.dumps(result["checks"], indent=2))
@@ -317,6 +355,64 @@ class TestServer(TeamTestCase):
             self.assertEqual(final["run"]["status"], "done")
             self.assertGreater(len(final["artifacts"]), 10)
             self.assertEqual(len(final["approvals"]), 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_goal_run_output_and_artifact_download(self):
+        server = serve("127.0.0.1", 0, self.tmp)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def get(path):
+                with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}{path}", timeout=15) as r:
+                    return r.status, dict(r.headers), r.read()
+
+            goal = ("ابن حزمة إطلاق صغيرة لمنتج تجريبي: صفحة هبوط، "
+                    "فيديو عمودي بترجمة، سكربت مشهد ثلاثي الأبعاد")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/runs",
+                data=json.dumps({"goal": goal}).encode("utf-8"),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=15) as r:
+                started = json.loads(r.read().decode("utf-8"))
+            import time
+            deadline = time.time() + 90
+            final = None
+            while time.time() < deadline:
+                _, _, body = get(f"/api/runs/{started['run_id']}")
+                data = json.loads(body.decode("utf-8"))
+                if data["run"]["status"] in ("done", "failed", "cancelled"):
+                    final = data
+                    break
+                time.sleep(0.3)
+            self.assertIsNotNone(final, "goal run did not finish")
+            self.assertEqual(final["run"]["status"], "done")
+            output = final["output"]
+            self.assertTrue(output["folder"])
+            self.assertEqual(len(output["agents_ran"]), 10)
+            self.assertGreater(len(output["summary"]), 10)
+            spec = next(a for a in final["artifacts"]
+                        if a["name"] == "spec.md")
+            status, headers, body = get(spec["view_url"])
+            self.assertEqual(status, 200)
+            self.assertIn(b"Specification", body)
+            self.assertIn("inline", headers.get("Content-Disposition", ""))
+            status, headers, body = get(spec["download_url"])
+            self.assertEqual(status, 200)
+            self.assertGreater(len(body), 0)
+            self.assertIn("attachment",
+                          headers.get("Content-Disposition", ""))
+            landing = next(a for a in final["artifacts"]
+                           if a["name"] == "landing/index.html")
+            status, headers, body = get(landing["view_url"])
+            self.assertEqual(status, 200)
+            self.assertIn("text/html", headers.get("Content-Type", ""))
+            self.assertIn(b"<h1>", body)
+            _, _, body = get("/")
+            self.assertIn('id="output"', body.decode("utf-8"))
         finally:
             server.shutdown()
             server.server_close()

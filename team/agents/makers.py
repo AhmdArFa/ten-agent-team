@@ -473,9 +473,13 @@ class Hands(BaseAgent):
     def run(self, ctx, task: Task) -> dict:
         self.use_tool("file_write_sandbox")
         workdir = ctx.store.sandbox_path(ctx.run_id, "hands")
+        accent = task.inputs.get("accent")
+        if not accent:
+            design = (task.inputs.get("_deps") or {}).get("design") or {}
+            accent = ((design.get("tokens") or {}).get("color") or {}).get(
+                "accent", "#0e7c7b")
         scaffold = self.scaffold_landing(
-            workdir, task.inputs.get("title", "Test product"),
-            task.inputs.get("accent", "#0e7c7b"))
+            workdir, task.inputs.get("title", "Test product"), accent)
         wrapper = None
         if task.inputs.get("openapi"):
             wrapper = self.generate_wrapper(task.inputs["openapi"])

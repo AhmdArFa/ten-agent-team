@@ -14,16 +14,92 @@ def load_fixture(name: str):
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
 
 
+CORE_AGENTS = ["project_manager", "researcher", "designer", "reviewer",
+               "accountant"]
+
+# Goal routing keywords, Arabic and English. A maker or ops agent joins the
+# run only when the goal actually asks for its kind of work, so a research
+# only goal never spins up video or 3D jobs it did not ask for.
+ROUTING_KEYWORDS = {
+    "video_editor": [
+        "video", "reel", "reels", "clip", "caption", "captions", "subtitle",
+        "subtitles", "ffmpeg", "مونتاج", "فيديو", "ريل", "ريلز", "ترجمة",
+        "كابشن", "مقطع",
+    ],
+    "artist_3d": [
+        "3d", "blender", "three dimensional", "scene script",
+        "ثلاثي الأبعاد", "ثلاثي الابعاد", "مشهد", "بلندر", "مجسم",
+    ],
+    "hands": [
+        "landing page", "landing", "website", "web site", "app", "code",
+        "build", "scaffold", "api", "cli", "صفحة هبوط", "صفحة", "كود",
+        "بناء", "ابن", "موقع", "تطبيق", "برمجة", "هبوط",
+    ],
+    "supervisor": [
+        "parallel", "supervisor", "workers", "merge", "بالتوازي", "مشرف",
+        "عمال", "دمج",
+    ],
+    "remote": [
+        "remote", "control room", "approve", "approval", "ريموت", "تحكم",
+        "موافقة", "غرفة تحكم",
+    ],
+}
+
+LAUNCH_KEYWORDS = [
+    "launch package", "launch", "حزمة إطلاق", "حزمة اطلاق", "إطلاق منتج",
+    "اطلاق منتج",
+]
+
+
+def route_goal(goal: str) -> dict:
+    """Decide which agents a goal needs, with the matched keywords as proof.
+
+    The core five always run. Maker and ops agents join when the goal text
+    asks for their work. Hands work pulls in the Supervisor for isolated
+    parallel execution and merge gating, and supervised work pulls in Remote
+    as the recorded control surface, so a full launch package goal touches
+    all ten agents while a research only goal stays lean.
+    """
+    text = (goal or "").lower()
+    matched = {}
+    for agent, keywords in ROUTING_KEYWORDS.items():
+        hits = [k for k in keywords if k in text]
+        if hits:
+            matched[agent] = hits
+    launch_hits = [k for k in LAUNCH_KEYWORDS if k in text]
+    if launch_hits:
+        for agent in ("video_editor", "artist_3d", "hands"):
+            matched.setdefault(agent, []).extend(launch_hits)
+    if "hands" in matched and "supervisor" not in matched:
+        matched["supervisor"] = ["hands work needs supervised isolation"]
+    if "supervisor" in matched and "remote" not in matched:
+        matched["remote"] = ["supervised work needs a control surface"]
+    agents = list(CORE_AGENTS)
+    for agent in ("video_editor", "artist_3d", "hands", "supervisor", "remote"):
+        if agent in matched:
+            agents.append(agent)
+    return {"agents": agents, "matched": matched,
+            "launch_package": bool(launch_hits)}
+
+
 def run_goal(store, goal: str, budget_tokens: int = 200000,
              constraints: dict | None = None, provider=None,
              ctx_holder: dict | None = None) -> dict:
-    """Generic goal run: plan, research honestly, design, review, account."""
+    """Goal run routed by the goal text.
+
+    Core five always run. Video, 3D, Hands, Supervisor, and Remote join
+    when the goal asks for their work, in Arabic or English.
+    """
     constraints = constraints or {}
+    routing = route_goal(goal)
+    routed = set(routing["agents"])
     run_id = store.create_run(goal, budget_tokens)
     ctx = RunContext(store, run_id, budget_tokens, provider=provider)
     if ctx_holder is not None:
         ctx_holder[run_id] = ctx
     agents = build_agents()
+    store.event(run_id, "routing",
+                "Agents routed: " + ", ".join(routing["agents"]))
     tasks = [
         Task(id="plan", title="Plan and specification", agent="project_manager",
              inputs={"goal": goal, "constraints": constraints}),
@@ -33,22 +109,61 @@ def run_goal(store, goal: str, budget_tokens: int = 200000,
                      "claims": []}),
         Task(id="design", title="Design system and tokens", agent="designer",
              deps=["plan"], inputs={"brief": goal}),
-        Task(id="review", title="Review the plan", agent="reviewer",
-             deps=["research", "design"],
-             inputs={"text": goal, "checks": {"plan_present": True}}),
-        Task(id="account", title="Budget and ledger report", agent="accountant",
-             deps=["review"], inputs={"budget_tokens": budget_tokens,
-                                      "items": [], "query": goal}),
     ]
+    maker_ids = []
+    if "hands" in routed:
+        hands_inputs = {"title": constraints.get("title", goal[:80]),
+                        "brief": goal}
+        if constraints.get("openapi"):
+            hands_inputs["openapi"] = constraints["openapi"]
+        tasks.append(Task(
+            id="build", title="Build in sandbox with tests", agent="hands",
+            deps=["design"], inputs=hands_inputs))
+        maker_ids.append("build")
+    if "video_editor" in routed:
+        tasks.append(Task(
+            id="video", title="Vertical video export with captions",
+            agent="video_editor", deps=["plan"],
+            inputs={"captions": constraints.get(
+                "captions", [goal[:60], "Ten agents. One goal."])}))
+        maker_ids.append("video")
+    if "artist_3d" in routed:
+        tasks.append(Task(
+            id="scene3d", title="3D scene script and manifest",
+            agent="artist_3d", deps=["plan"], inputs={"brief": goal}))
+        maker_ids.append("scene3d")
+    tasks.append(Task(
+        id="review", title="Review the plan and outputs", agent="reviewer",
+        deps=["research", "design"] + maker_ids,
+        inputs={"text": goal, "checks": {"plan_present": True}}))
+    tail_deps = ["review"]
+    if "supervisor" in routed:
+        tasks.append(Task(
+            id="supervise", title="Parallel isolated workers and merge gate",
+            agent="supervisor", deps=["review"] + (
+                ["build"] if "build" in maker_ids else []),
+            inputs={}))
+        tail_deps.append("supervise")
+    if "remote" in routed:
+        tasks.append(Task(
+            id="remote", title="Remote control surface record", agent="remote",
+            deps=list(tail_deps), inputs={"action": "status"}))
+        tail_deps.append("remote")
+    tasks.append(Task(
+        id="account", title="Budget and ledger report", agent="accountant",
+        deps=tail_deps, inputs={"budget_tokens": budget_tokens,
+                                "items": [], "query": goal}))
     summary = Orchestrator(ctx, agents).execute(tasks)
     status = "done" if summary["failed"] == 0 and summary["blocked"] == 0 else "failed"
     if ctx.cancel_event.is_set():
         status = "cancelled"
     result = {"run_id": run_id, "status": status, "summary": summary,
+              "routing": routing,
               "ledger": store.ledger_totals(run_id),
               "artifacts": store.list_artifacts(run_id)}
     store.finish_run(run_id, status,
-                     {"done": summary["done"], "total": summary["total"]})
+                     {"done": summary["done"], "total": summary["total"],
+                      "agents": routing["agents"]})
     return result
 
 

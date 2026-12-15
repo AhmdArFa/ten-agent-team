@@ -38,12 +38,16 @@
     <div class="row spread">
       <h2 id="run-h">التشغيل الحالي</h2>
       <div class="row">
-        <button id="pause-btn" type="button">إيقاف مؤقت</button>
-        <button id="resume-btn" type="button">استئناف</button>
-        <button id="cancel-btn" class="danger" type="button">إلغاء</button>
+        <button id="pause-btn" type="button" disabled>إيقاف مؤقت</button>
+        <button id="resume-btn" type="button" disabled>استئناف</button>
+        <button id="cancel-btn" class="danger" type="button" disabled>إلغاء</button>
       </div>
     </div>
     <p id="run-meta" class="muted">لا يوجد تشغيل بعد.</p>
+    <h3 id="t-output">النتيجة</h3>
+    <div id="output">
+      <p class="muted" id="output-empty">لسه مفيش نتيجة. شغل هدف وهتظهر النتيجة هنا.</p>
+    </div>
     <h3 id="t-tasks">المهام</h3>
     <ul id="tasks" class="list"></ul>
     <h3 id="t-approvals">الموافقات</h3>

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from .agents import build_agents
 from .store import Store
@@ -72,13 +73,34 @@ def make_handler(app: App):
             cookie = self.headers.get("Cookie", "")
             return header == app.access_token or f"team_token={app.access_token}" in cookie
 
-        def _send(self, code: int, body: bytes, content_type: str):
+        def _send(self, code: int, body: bytes, content_type: str,
+                  disposition: str | None = None):
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
+            if disposition:
+                self.send_header("Content-Disposition", disposition)
             self.end_headers()
             self.wfile.write(body)
+
+        def _send_artifact_file(self, artifact_id: str, download: bool):
+            art = app.store.artifact_file(artifact_id)
+            if not art or not art["exists"]:
+                self._json(404, {"error": "artifact not found"})
+                return
+            name = art["name"]
+            ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            if name.endswith((".md", ".srt", ".py", ".css", ".js")):
+                ctype = "text/plain; charset=utf-8"
+            if name.endswith(".html"):
+                ctype = "text/html; charset=utf-8"
+            filename = Path(name).name or "artifact"
+            mode = "attachment" if download else "inline"
+            disposition = (
+                f"{mode}; filename=\"{filename}\"; "
+                f"filename*=UTF-8''{quote(filename)}")
+            self._send(200, Path(art["path"]).read_bytes(), ctype, disposition)
 
         def _json(self, code: int, data):
             self._send(code, json.dumps(data, ensure_ascii=False).encode("utf-8"),
@@ -130,10 +152,26 @@ def make_handler(app: App):
                     self._json(404, {"error": "run not found"})
                     return
                 if len(parts) == 3:
+                    artifacts = store.list_artifacts(run_id)
+                    tasks = store.list_tasks(run_id)
                     self._json(200, {
                         "run": run,
-                        "tasks": store.list_tasks(run_id),
-                        "artifacts": store.list_artifacts(run_id),
+                        "tasks": tasks,
+                        "artifacts": artifacts,
+                        "output": {
+                            "folder": store.run_output_dir(run_id),
+                            "summary": [
+                                {"name": a["name"], "agent": a["agent"],
+                                 "version": a["version"], "size": a["size"],
+                                 "view_url": a["view_url"],
+                                 "download_url": a["download_url"]}
+                                for a in artifacts],
+                            "agents_ran": sorted(
+                                {t["agent"] for t in tasks}),
+                            "tasks_done": sum(
+                                1 for t in tasks if t["status"] == "done"),
+                            "tasks_total": len(tasks),
+                        },
                         "approvals": store.list_approvals(run_id),
                         "ledger": store.ledger_totals(run_id),
                         "ledger_rows": store.ledger_rows(run_id),
@@ -145,11 +183,19 @@ def make_handler(app: App):
                 else:
                     self._json(404, {"error": "not found"})
             elif path.startswith("/api/artifacts/"):
-                artifact_id = path.strip("/").split("/")[2]
+                parts = path.strip("/").split("/")
+                artifact_id = parts[2]
+                if len(parts) == 4 and parts[3] in ("view", "download"):
+                    self._send_artifact_file(
+                        artifact_id, download=parts[3] == "download")
+                    return
                 art = store.read_artifact(artifact_id)
                 if not art:
                     self._json(404, {"error": "artifact not found"})
                 else:
+                    art["view_url"] = f"/api/artifacts/{artifact_id}/view"
+                    art["download_url"] = (
+                        f"/api/artifacts/{artifact_id}/download")
                     self._json(200, art)
             else:
                 self._json(404, {"error": "not found"})

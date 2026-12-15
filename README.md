@@ -22,6 +22,10 @@ cd ten-agent-team
 python3 run.py
 ```
 
+On Windows PowerShell, use `py run.py` instead of `python3 run.py` if
+`python3` is not on your PATH. To update an existing clone: stop the
+server with Ctrl+C, run `git pull`, then start it again.
+
 Open http://127.0.0.1:8765 in your browser. The control room starts in
 Arabic with full RTL, and one button switches it to English.
 
@@ -84,6 +88,43 @@ implementation here is original. No code was copied from those projects.
    the approval.
 8. The Accountant reconciles the ledger and reports budget use. The run
    closes with a retrospective and a package manifest.
+
+## Goal routing
+
+The goal box routes by the goal text itself, in Arabic and English. The
+core five always run: Project Manager, Researcher, Designer, Reviewer,
+and Accountant. The maker and ops agents join only when the goal asks for
+their work:
+
+| Agent | Joins when the goal mentions |
+|-------|------------------------------|
+| Video Editor | video, reel, clip, captions, subtitles, ffmpeg, مونتاج, فيديو, ريل, ترجمة |
+| 3D Artist | 3D, Blender, scene script, ثلاثي الأبعاد, مشهد, مجسم |
+| Hands | landing page, website, app, code, build, صفحة هبوط, كود, بناء, موقع, تطبيق |
+| Supervisor | parallel work, workers, merge, or automatically when Hands runs |
+| Remote | remote control or approval wording, or automatically when the Supervisor runs |
+
+A launch package goal (حزمة إطلاق or launch package) pulls in video, 3D,
+and build work, so with the Supervisor and Remote it touches all ten
+agents in one normal goal run. A research only goal stays lean and never
+spins up video or 3D jobs it did not ask for. Routing is keyword based
+and recorded in the run log with the agents selected. It is a routing
+heuristic, not a model decision, so wording matters: name the outputs
+you want in the goal.
+
+## Output section
+
+When a run produces artifacts, the control room shows an Output section
+at the top of the run: a summary line of tasks done and agents that ran,
+the local output folder path for the run, and every artifact with its
+producing agent, size, and Open and Download buttons. Text artifacts
+(spec, DESIGN.md, research brief, review record, ledger report, 3D scene
+script and manifest, supervisor and remote reports) preview inline in
+the page. A landing page artifact previews in an embedded frame, and a
+video artifact plays in an embedded player when one exists. The same
+data is available through the API: run detail carries an `output` object
+with the folder, per artifact summary, view and download URLs, and the
+agents that ran.
 
 ## Architecture
 
@@ -191,6 +232,8 @@ Base URL: `http://127.0.0.1:8765`
 | POST | `/api/approvals/{id}/approve` | Approve the exact action |
 | POST | `/api/approvals/{id}/reject` | Reject the exact action |
 | GET | `/api/artifacts/{id}` | Artifact metadata, provenance, and content |
+| GET | `/api/artifacts/{id}/view` | Artifact file inline, for preview and players |
+| GET | `/api/artifacts/{id}/download` | Artifact file as a download |
 | GET | `/api/memory` | Stored memory entries |
 | POST | `/api/memory` | Store a memory entry, redacted before storage |
 | DELETE | `/api/memory/{id}` | Delete a memory entry |
@@ -209,7 +252,10 @@ reconciliation, budget hard stops, designer tokens and critique, Hands
 scaffolding, wrapper generation and mutating command refusal, the 3D scene
 script and honest render state, the ffmpeg vertical export with probe
 verification, supervisor isolation, retry, diffs and merge gate, the
-generic goal run, the full acceptance scenario, and the HTTP API and UI.
+generic goal run, Arabic goal routing to all ten agents, research only
+routing that skips maker agents, artifact view and download endpoints
+with non-empty output content, the full acceptance scenario, and the
+HTTP API and UI.
 
 ## Acceptance scenario
 
