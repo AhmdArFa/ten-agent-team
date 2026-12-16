@@ -26,6 +26,11 @@ def redact(text: str) -> str:
 class Store:
     """SQLite state plus on-disk versioned artifacts with provenance."""
 
+    @staticmethod
+    def _restrict_permissions(path: Path, mode: int):
+        if os.name == "posix":
+            os.chmod(path, mode)
+
     def __init__(self, root: str | Path):
         # Resolve to an absolute path. The server default data dir is the
         # relative "data", and sandbox subprocesses run with cwd set to a
@@ -34,12 +39,19 @@ class Store:
         # the server directory and point at nested paths that do not exist
         # (this broke the ffmpeg video export on Windows).
         self.root = Path(root).resolve()
-        self.root.mkdir(parents=True, exist_ok=True)
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._restrict_permissions(self.root, 0o700)
         self.artifacts_dir = self.root / "artifacts"
         self.sandbox_dir = self.root / "sandbox"
-        self.artifacts_dir.mkdir(exist_ok=True)
-        self.sandbox_dir.mkdir(exist_ok=True)
+        self.artifacts_dir.mkdir(exist_ok=True, mode=0o700)
+        self.sandbox_dir.mkdir(exist_ok=True, mode=0o700)
+        self._restrict_permissions(self.artifacts_dir, 0o700)
+        self._restrict_permissions(self.sandbox_dir, 0o700)
         self.db_path = self.root / "team.db"
+        if os.name == "posix":
+            fd = os.open(self.db_path, os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
+            self._restrict_permissions(self.db_path, 0o600)
         self._lock = threading.Lock()
         self._init_db()
 
@@ -195,7 +207,8 @@ class Store:
                      provenance: dict | None = None) -> dict:
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name)
         run_dir = self.artifacts_dir / run_id
-        run_dir.mkdir(parents=True, exist_ok=True)
+        run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._restrict_permissions(run_dir, 0o700)
         with self._conn() as c:
             row = c.execute(
                 "SELECT MAX(version) v FROM artifacts WHERE run_id=? AND name=?",
@@ -419,8 +432,12 @@ class Store:
             c.execute("DELETE FROM memory WHERE id=?", (memory_id,))
 
     def sandbox_path(self, run_id: str, name: str) -> Path:
-        p = self.sandbox_dir / run_id / re.sub(r"[^A-Za-z0-9._-]+", "_", name)
-        p.mkdir(parents=True, exist_ok=True)
+        run_dir = self.sandbox_dir / run_id
+        run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._restrict_permissions(run_dir, 0o700)
+        p = run_dir / re.sub(r"[^A-Za-z0-9._-]+", "_", name)
+        p.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._restrict_permissions(p, 0o700)
         return p
 
     # accounts, sessions, plans
@@ -445,6 +462,21 @@ class Store:
                 "INSERT INTO users VALUES (?,?,?,?,?,?,?,?)",
                 (user_id, email.strip().lower(), name, password_hash,
                  role, plan_code, 1, now()))
+        return self.get_user(user_id)
+
+    def create_first_admin_if_empty(self, email: str, name: str,
+                                    password_hash: str) -> dict | None:
+        """Atomically create the first admin; return None if setup already ran."""
+        user_id = new_id("user")
+        with self._lock, self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            count = c.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
+            if count:
+                return None
+            c.execute(
+                "INSERT INTO users VALUES (?,?,?,?,?,?,?,?)",
+                (user_id, email.strip().lower(), name, password_hash,
+                 "admin", "platinum", 1, now()))
         return self.get_user(user_id)
 
     def get_user(self, user_id: str) -> dict | None:

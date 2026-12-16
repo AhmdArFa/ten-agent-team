@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import ipaddress
 import mimetypes
 import os
+import sqlite3
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +31,10 @@ STATIC = {
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
 SESSION_COOKIE = "team_session"
+LOGIN_FAILURE_LIMIT = 5
+LOGIN_WINDOW_SECONDS = 15 * 60
+LOGIN_LOCK_SECONDS = 15 * 60
+LOGIN_TRACKED_KEYS = 10_000
 
 
 class App:
@@ -37,6 +43,12 @@ class App:
         self.contexts: dict = {}
         self.agents = build_agents()
         self.access_token = os.environ.get("TEAM_ACCESS_TOKEN", "")
+        self.cookie_secure = os.environ.get(
+            "TEAM_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes")
+        self._login_lock = threading.Lock()
+        self._login_failures: dict = {}
+        self._quota_lock = threading.Lock()
+        self._quota_pending: dict[str, int] = {}
         self._bootstrap_admin()
 
     def _bootstrap_admin(self):
@@ -44,12 +56,71 @@ class App:
         email = os.environ.get("TEAM_ADMIN_EMAIL", "").strip()
         password = os.environ.get("TEAM_ADMIN_PASSWORD", "")
         if email and password and self.store.user_count() == 0:
-            self.store.create_user(
+            self.store.create_first_admin_if_empty(
                 email, os.environ.get("TEAM_ADMIN_NAME", "Admin"),
-                hash_password(password), role="admin",
-                plan_code="platinum")
+                hash_password(password))
 
-    def _start(self, fn) -> dict:
+    def login_retry_after(self, key: tuple[str, str]) -> int:
+        now = time.monotonic()
+        with self._login_lock:
+            entry = self._login_failures.get(key)
+            if not entry:
+                return 0
+            if entry["locked_until"] > now:
+                return max(1, int(entry["locked_until"] - now + 0.999))
+            if now - entry["window_start"] >= LOGIN_WINDOW_SECONDS:
+                del self._login_failures[key]
+            return 0
+
+    def record_login_failure(self, key: tuple[str, str]):
+        now = time.monotonic()
+        with self._login_lock:
+            entry = self._login_failures.get(key)
+            if not entry or now - entry["window_start"] >= LOGIN_WINDOW_SECONDS:
+                entry = {"attempts": 0, "window_start": now,
+                         "locked_until": 0.0}
+            entry["attempts"] += 1
+            if entry["attempts"] >= LOGIN_FAILURE_LIMIT:
+                entry["locked_until"] = now + LOGIN_LOCK_SECONDS
+            self._login_failures[key] = entry
+            while len(self._login_failures) > LOGIN_TRACKED_KEYS:
+                del self._login_failures[next(iter(self._login_failures))]
+
+    def clear_login_failures(self, key: tuple[str, str]):
+        with self._login_lock:
+            self._login_failures.pop(key, None)
+
+    def reserve_run_quota(self, user_id: str, plan: dict,
+                          routed_agents: list, plans: list) -> dict:
+        """Atomically gate and reserve a run slot within this process."""
+        with self._quota_lock:
+            used = self.store.usage_this_period(user_id)["runs"]
+            pending = self._quota_pending.get(user_id, 0)
+            gate = check_run_allowed(plan, routed_agents, used + pending, plans)
+            if gate["allowed"]:
+                self._quota_pending[user_id] = pending + 1
+            return gate
+
+    def _quota_release_callback(self, user_id: str):
+        released = False
+        release_lock = threading.Lock()
+
+        def release():
+            nonlocal released
+            with release_lock:
+                if released:
+                    return
+                released = True
+            with self._quota_lock:
+                pending = self._quota_pending.get(user_id, 0)
+                if pending <= 1:
+                    self._quota_pending.pop(user_id, None)
+                else:
+                    self._quota_pending[user_id] = pending - 1
+
+        return release
+
+    def _start(self, fn, on_run_created=None, on_done=None) -> dict:
         holder: dict = {}
         before = {r["id"] for r in self.store.list_runs(200)}
 
@@ -57,26 +128,46 @@ class App:
             try:
                 fn(holder)
             except Exception as e:  # noqa: BLE001
-                self.store.event("system", "error", f"run failed: {e}")
+                self.store.event("system", "error",
+                                 f"run failed ({type(e).__name__})")
+            finally:
+                if on_done:
+                    on_done()
 
-        threading.Thread(target=target, daemon=True).start()
+        worker = threading.Thread(target=target, daemon=True)
+        try:
+            worker.start()
+        except Exception:
+            if on_done:
+                on_done()
+            raise
         # Wait briefly for the new run row so the client gets its id.
         for _ in range(250):
-            for run in self.store.list_runs(5):
-                if run["id"] not in before:
-                    if run["id"] in holder:
-                        self.contexts[run["id"]] = holder[run["id"]]
-                    return {"run_id": run["id"], "status": "running"}
+            for run_id, context in list(holder.items()):
+                if run_id not in before:
+                    self.contexts[run_id] = context
+                    if on_run_created:
+                        on_run_created()
+                    return {"run_id": run_id, "status": "running"}
             time.sleep(0.02)
         return {"status": "starting"}
 
     def start_goal(self, goal: str, budget: int,
                    user_id: str | None = None,
-                   constraints: dict | None = None) -> dict:
-        return self._start(
-            lambda holder: run_goal(self.store, goal, budget,
-                                    constraints=constraints,
-                                    ctx_holder=holder, user_id=user_id))
+                   constraints: dict | None = None,
+                   quota_user_id: str | None = None) -> dict:
+        release = (self._quota_release_callback(quota_user_id)
+                   if quota_user_id else None)
+        try:
+            return self._start(
+                lambda holder: run_goal(self.store, goal, budget,
+                                        constraints=constraints,
+                                        ctx_holder=holder, user_id=user_id),
+                on_run_created=release, on_done=release)
+        except Exception:
+            if release:
+                release()
+            raise
 
     def start_acceptance(self, budget: int) -> dict:
         return self._start(
@@ -127,12 +218,25 @@ def make_handler(app: App):
         def _owns_run(self, user: dict, run: dict) -> bool:
             return user["role"] == "admin" or run.get("user_id") == user["id"]
 
+        def _origin_allowed(self) -> bool:
+            origin = self.headers.get("Origin")
+            if not origin:
+                return True
+            parsed = urlparse(origin)
+            return (parsed.scheme in ("http", "https")
+                    and parsed.netloc.lower() ==
+                    self.headers.get("Host", "").lower()
+                    and parsed.path in ("", "/")
+                    and not parsed.params and not parsed.query
+                    and not parsed.fragment)
+
         def _send(self, code: int, body: bytes, content_type: str,
                   disposition: str | None = None,
                   cookie: str | None = None):
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy",
                              "strict-origin-when-cross-origin")
@@ -151,8 +255,9 @@ def make_handler(app: App):
             self.wfile.write(body)
 
         def _session_cookie(self, token: str) -> str:
+            secure = "; Secure" if app.cookie_secure else ""
             return (f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; "
-                    f"SameSite=Lax; Max-Age={SESSION_DAYS * 86400}")
+                    f"SameSite=Lax; Max-Age={SESSION_DAYS * 86400}{secure}")
 
         def _login_response(self, user: dict, code: int = 200):
             token = new_session_token()
@@ -193,11 +298,20 @@ def make_handler(app: App):
                        "application/json; charset=utf-8")
 
         def _body(self) -> dict:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length > 1_000_000:
-                raise ValueError("body too large")
+            content_type = self.headers.get("Content-Type", "")
+            if content_type.split(";", 1)[0].strip().lower() != "application/json":
+                raise ValueError("JSON content type required")
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                raise ValueError("invalid content length") from None
+            if length < 0 or length > 1_000_000:
+                raise ValueError("invalid request size")
             raw = self.rfile.read(length) if length else b"{}"
-            return json.loads(raw.decode("utf-8") or "{}")
+            body = json.loads(raw.decode("utf-8") or "{}")
+            if not isinstance(body, dict):
+                raise ValueError("JSON object required")
+            return body
 
         def do_GET(self):
             path = urlparse(self.path).path
@@ -211,8 +325,8 @@ def make_handler(app: App):
                 return
             try:
                 self._route_get(path)
-            except Exception as e:  # noqa: BLE001
-                self._json(500, {"error": f"{type(e).__name__}: {e}"})
+            except Exception:  # noqa: BLE001
+                self._json(500, {"error": "internal server error"})
 
         def _route_get(self, path: str):
             store = app.store
@@ -357,7 +471,7 @@ def make_handler(app: App):
         def _sse(self, run_id: str):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Cache-Control", "no-cache, no-store")
             self.end_headers()
             last_id = 0
             deadline = time.time() + 25
@@ -379,21 +493,28 @@ def make_handler(app: App):
                 pass
 
         def do_POST(self):
+            if not self._origin_allowed():
+                self._json(403, {"error": "request origin not allowed"})
+                return
             path = urlparse(self.path).path
             try:
                 body = self._body()
                 self._route_post(path, body)
-            except Exception as e:  # noqa: BLE001
-                self._json(400, {"error": f"{type(e).__name__}: {e}"})
+            except ValueError:
+                self._json(400, {"error": "invalid request"})
+            except Exception:  # noqa: BLE001
+                self._json(500, {"error": "internal server error"})
 
         def _credentials(self, body: dict):
             email = str(body.get("email", "")).strip().lower()
             password = str(body.get("password", ""))
             name = str(body.get("name", "")).strip()
-            if "@" not in email or len(password) < 8:
+            if ("@" not in email or len(email) > 254
+                    or len(password) < 8 or len(password) > 1024
+                    or len(name) > 120):
                 self._json(400, {
-                    "error": "valid email and password of 8+ chars required",
-                    "error_ar": "اكتب بريد صحيح وكلمة سر 8 حروف على الأقل."})
+                    "error": "valid email, password (8-1024 chars), and name required",
+                    "error_ar": "اكتب بريد صحيح وكلمة سر من 8 إلى 1024 حرفًا واسمًا أقصر من 120 حرفًا."})
                 return None
             return email, password, name
 
@@ -406,13 +527,12 @@ def make_handler(app: App):
                     return
                 email, password, name = creds
                 if path == "/api/setup":
-                    if store.user_count() > 0:
+                    user = store.create_first_admin_if_empty(
+                        email, name or "Admin", hash_password(password))
+                    if not user:
                         self._json(409, {"error": "setup already done",
                                          "error_ar": "الإعداد اتعمل قبل كده."})
                         return
-                    user = store.create_user(
-                        email, name or "Admin", hash_password(password),
-                        role="admin", plan_code="platinum")
                 else:
                     if store.user_count() == 0:
                         self._json(409, {
@@ -423,21 +543,40 @@ def make_handler(app: App):
                         self._json(409, {"error": "email already registered",
                                          "error_ar": "البريد ده مسجل قبل كده."})
                         return
-                    user = store.create_user(
-                        email, name or email.split("@")[0],
-                        hash_password(password), role="user",
-                        plan_code="free")
+                    try:
+                        user = store.create_user(
+                            email, name or email.split("@")[0],
+                            hash_password(password), role="user",
+                            plan_code="free")
+                    except sqlite3.IntegrityError:
+                        self._json(409, {"error": "email already registered",
+                                         "error_ar": "البريد ده مسجل قبل كده."})
+                        return
                 self._login_response(user, code=201)
                 return
             if path == "/api/login":
                 email = str(body.get("email", "")).strip().lower()
-                record = store.get_user_by_email(email, with_hash=True)
-                if not record or not verify_password(
-                        str(body.get("password", "")),
-                        record["password_hash"]):
+                password = str(body.get("password", ""))
+                if len(email) > 254 or len(password) > 1024:
                     self._json(401, {"error": "invalid credentials",
                                      "error_ar": "البريد أو كلمة السر غلط."})
                     return
+                rate_key = (self.client_address[0], email)
+                retry_after = app.login_retry_after(rate_key)
+                if retry_after:
+                    self._json(429, {
+                        "error": "too many login attempts",
+                        "error_ar": "محاولات الدخول كتير. حاول بعد شوية.",
+                        "retry_after_seconds": retry_after})
+                    return
+                record = store.get_user_by_email(email, with_hash=True)
+                if not record or not verify_password(
+                        password, record["password_hash"]):
+                    app.record_login_failure(rate_key)
+                    self._json(401, {"error": "invalid credentials",
+                                     "error_ar": "البريد أو كلمة السر غلط."})
+                    return
+                app.clear_login_failures(rate_key)
                 self._login_response(store.get_user(record["id"]))
                 return
             if path == "/api/logout":
@@ -535,8 +674,9 @@ def make_handler(app: App):
                     reference = {"url": reference_url}
                 if user["role"] != "admin":
                     usage = store.usage_this_period(user["id"])
+                    routed_agents = route_goal(goal)["agents"]
                     gate = check_run_allowed(
-                        plan, route_goal(goal)["agents"], usage["runs"],
+                        plan, routed_agents, usage["runs"],
                         store.list_plans())
                     features = plan.get("features") or {}
                     if gate["allowed"] and want_ai and not features.get("ai_features"):
@@ -558,6 +698,10 @@ def make_handler(app: App):
                                              "the Gold plan. Upgrade "
                                              "your plan.",
                                 "upgrade_to": "gold"}
+                    if gate["allowed"]:
+                        gate = app.reserve_run_quota(
+                            user["id"], plan, routed_agents,
+                            store.list_plans())
                     if not gate["allowed"]:
                         self._json(403, {
                             "error": gate.get("reason_en", "plan limit"),
@@ -572,6 +716,8 @@ def make_handler(app: App):
                 self._json(202, app.start_goal(
                     goal, budget,
                     user_id=None if user["id"] == "operator" else user["id"],
+                    quota_user_id=(user["id"] if user["role"] != "admin"
+                                   else None),
                     constraints={"ai_features": want_ai,
                                  "localize_to": localize_to,
                                  "pipeline": pipeline["code"] if pipeline else "",
@@ -641,6 +787,9 @@ def make_handler(app: App):
                 self._json(404, {"error": "not found"})
 
         def do_DELETE(self):
+            if not self._origin_allowed():
+                self._json(403, {"error": "request origin not allowed"})
+                return
             path = urlparse(self.path).path
             if not self._require_admin():
                 return
@@ -653,9 +802,24 @@ def make_handler(app: App):
     return Handler
 
 
+def _is_loopback_bind(host: str) -> bool:
+    if host.strip().lower() == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
+        return address.is_loopback
+    except ValueError:
+        return False
+
+
 def serve(host: str = "127.0.0.1", port: int = 8765,
           data_dir: str = "data") -> ThreadingHTTPServer:
     app = App(data_dir)
+    if not _is_loopback_bind(host) and app.store.user_count() == 0:
+        raise RuntimeError(
+            "Refusing a non-loopback bind before admin setup. Set "
+            "TEAM_ADMIN_EMAIL and TEAM_ADMIN_PASSWORD before starting "
+            "the server, or bind to localhost for initial setup.")
     server = ThreadingHTTPServer((host, port), make_handler(app))
     server.app = app  # for tests
     return server
@@ -667,7 +831,8 @@ if __name__ == "__main__":
     data = os.environ.get("TEAM_DATA_DIR", "data")
     srv = serve(host, port, data)
     print(f"Ten Agent Team control room: http://{host}:{port}")
-    print("Bind is local by default. Set TEAM_ACCESS_TOKEN before exposing it.")
+    print("For remote access, terminate TLS at a trusted reverse proxy "
+          "and set TEAM_COOKIE_SECURE=1.")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

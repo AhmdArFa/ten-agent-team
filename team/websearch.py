@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import html
+import http.client
 import ipaddress
 import json
 import os
 import re
 import socket
+import ssl
 import time
 import urllib.parse
 import urllib.request
@@ -45,6 +47,90 @@ def _get(url: str, timeout: float | None = None) -> bytes:
                                 "text/html;q=0.8"})
     with urllib.request.urlopen(request, timeout=timeout or _timeout()) as r:
         return r.read(2_000_000)
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, port: int, address: str, timeout: float):
+        super().__init__(host, port=port, timeout=timeout)
+        self._address = address
+
+    def connect(self):
+        self.sock = socket.create_connection(
+            (self._address, self.port), self.timeout, self.source_address)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, port: int, address: str, timeout: float):
+        super().__init__(host, port=port, timeout=timeout,
+                         context=ssl.create_default_context())
+        self._address = address
+
+    def connect(self):
+        sock = socket.create_connection(
+            (self._address, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(
+            sock, server_hostname=self.host)
+
+
+def _get_public_page(url: str, timeout: float | None = None) -> bytes:
+    """Fetch one public URL without redirects and pin DNS to a public IP."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise WebSearchUnavailable("Only public http or https URLs.")
+    if parsed.username or parsed.password or "%" in parsed.hostname:
+        raise WebSearchUnavailable("Credentials and scoped hosts are refused.")
+    host = parsed.hostname
+    expected_port = 443 if parsed.scheme == "https" else 80
+    try:
+        port = parsed.port or expected_port
+    except ValueError:
+        raise WebSearchUnavailable("Invalid URL port.") from None
+    if port != expected_port:
+        raise WebSearchUnavailable("Only standard web ports are allowed.")
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise WebSearchUnavailable("Could not resolve public host.") from None
+    addresses = []
+    for info in infos:
+        address = info[4][0].split("%", 1)[0]
+        try:
+            public = ipaddress.ip_address(address).is_global
+        except ValueError:
+            public = False
+        if not public:
+            raise WebSearchUnavailable(
+                "Private or local addresses are refused.")
+        if address not in addresses:
+            addresses.append(address)
+    if not addresses:
+        raise WebSearchUnavailable("No public address was returned.")
+
+    connection_type = (_PinnedHTTPSConnection if parsed.scheme == "https"
+                       else _PinnedHTTPConnection)
+    connection = connection_type(
+        host, port, addresses[0], timeout or _timeout())
+    target = urllib.parse.urlunsplit(
+        ("", "", parsed.path or "/", parsed.query, ""))
+    try:
+        connection.request("GET", target, headers={
+            "Host": parsed.netloc,
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html, application/xhtml+xml;q=0.9, */*;q=0.1",
+            "Connection": "close",
+        })
+        response = connection.getresponse()
+        if 300 <= response.status < 400:
+            raise WebSearchUnavailable("Redirects are refused for reference URLs.")
+        if not 200 <= response.status < 300:
+            raise WebSearchUnavailable("The public page could not be fetched.")
+        return response.read(2_000_000)
+    except WebSearchUnavailable:
+        raise
+    except (OSError, http.client.HTTPException):
+        raise WebSearchUnavailable("The public page could not be fetched.") from None
+    finally:
+        connection.close()
 
 
 def _strip_html(text: str) -> str:
@@ -218,17 +304,7 @@ def fetch_public_page(url: str, max_chars: int = 6000) -> dict:
     host = parsed.hostname.lower()
     if any(host == d or host.endswith("." + d) for d in BLOCKED_DOMAINS):
         raise WebSearchUnavailable("That domain is refused by policy.")
-    try:
-        infos = socket.getaddrinfo(host, None)
-    except OSError:
-        raise WebSearchUnavailable(f"Could not resolve {host}.") from None
-    for info in infos:
-        address = ipaddress.ip_address(info[4][0])
-        if (address.is_private or address.is_loopback
-                or address.is_link_local or address.is_reserved):
-            raise WebSearchUnavailable(
-                "Private or local addresses are refused.")
-    raw = _get(url)
+    raw = _get_public_page(url)
     text = raw.decode("utf-8", "replace")
     text = re.sub(r"(?is)<(script|style|noscript).*?</\1>", " ", text)
     title_match = re.search(r"(?is)<title[^>]*>(.*?)</title>", text)

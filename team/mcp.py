@@ -61,7 +61,9 @@ def _redact(text: str, secrets) -> str:
     for secret in secrets or []:
         if secret and len(secret) >= 4:
             out = out.replace(secret, "[redacted]")
-    out = re.sub(r"(?i)(api[_-]?key|token|secret|password|authorization)"
+    out = re.sub(
+        r"(?i)([A-Za-z0-9_.-]*(?:api[_-]?key|token|secret|password|"
+        r"authorization|credential)s?)"
                  r"(\s*[:=]\s*)\S+", r"\1\2[redacted]", out)
     return out
 
@@ -83,7 +85,8 @@ class MCPServerConfig:
     def secrets(self) -> list:
         return [v for k, v in self.env.items()
                 if any(m in k.upper() for m in
-                       ("KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH"))]
+                       ("KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH",
+                        "CREDENTIAL"))]
 
     def fingerprint(self) -> str:
         raw = json.dumps(
