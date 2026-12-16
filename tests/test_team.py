@@ -1,6 +1,8 @@
+import ast
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -12,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from team.agents import build_agents
-from team.mcp import MCPError, MCPRegistry
+from team.mcp import MCPError, MCPRegistry, MCPServerConfig, _redact
 from team.models import ApprovalRequired, PermissionError_, Task, payload_hash
 from team.quality import (blocking, check_landing_html, check_tokens,
                           contrast_ratio, find_placeholders,
@@ -292,6 +294,27 @@ class TestMakerAgents(TeamTestCase):
             self.assertFalse(render["available"])
             self.assertEqual(render["status"], "unavailable")
 
+    def test_artist_brief_is_data_not_python_code(self):
+        artist = self.agents["artist_3d"]
+        hostile = "product\n\"\"\"\nimport os\nos.system('echo unsafe')\n\"\"\""
+        script = artist.scene_script(hostile)
+        tree = ast.parse(script)
+        brief = next(node for node in tree.body
+                     if isinstance(node, ast.Assign)
+                     and any(isinstance(target, ast.Name)
+                             and target.id == "SCENE_BRIEF"
+                             for target in node.targets))
+        self.assertEqual(brief.value.value, hostile[:200])
+        self.assertFalse(any(
+            isinstance(node, ast.Import) and
+            any(alias.name == "os" for alias in node.names)
+            for node in ast.walk(tree)))
+        self.assertFalse(any(
+            isinstance(node, ast.Call) and
+            isinstance(node.func, ast.Attribute) and
+            node.func.attr == "system"
+            for node in ast.walk(tree)))
+
     def test_video_editor_job(self):
         ctx = self.ctx()
         editor = self.agents["video_editor"]
@@ -399,6 +422,13 @@ class TestWorkflows(TeamTestCase):
 
 
 class TestServer(TeamTestCase):
+    def test_non_loopback_bind_requires_preconfigured_admin(self):
+        with mock.patch.dict(os.environ, {"TEAM_ADMIN_EMAIL": "",
+                                         "TEAM_ADMIN_PASSWORD": ""}):
+            with self.assertRaisesRegex(RuntimeError,
+                                        "TEAM_ADMIN_EMAIL and TEAM_ADMIN_PASSWORD"):
+                serve("0.0.0.0", 0, self.tmp)
+
     def test_api_and_ui(self):
         server = serve("127.0.0.1", 0, self.tmp)
         port = server.server_address[1]
@@ -788,17 +818,21 @@ class TestAccountsPlans(TeamTestCase):
     def _server(self):
         server = serve("127.0.0.1", 0, self.tmp)
         port = server.server_address[1]
+        self.server_app = server.app
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return port
 
-    def _call(self, port, method, path, body=None, cookie=None):
+    def _call(self, port, method, path, body=None, cookie=None,
+              origin=None, content_type="application/json"):
         import urllib.error
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": content_type}
         if cookie:
             headers["Cookie"] = cookie
+        if origin:
+            headers["Origin"] = origin
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}{path}",
             data=json.dumps(body).encode("utf-8") if body is not None else None,
@@ -810,6 +844,92 @@ class TestAccountsPlans(TeamTestCase):
         except urllib.error.HTTPError as e:
             return e.code, dict(e.headers), json.loads(
                 e.read().decode("utf-8") or "{}")
+
+    def test_data_files_are_private_on_posix(self):
+        if os.name != "posix":
+            self.skipTest("POSIX permission bits are not available")
+        self.assertEqual(stat.S_IMODE(self.store.root.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(self.store.artifacts_dir.stat().st_mode),
+                         0o700)
+        self.assertEqual(stat.S_IMODE(self.store.sandbox_dir.stat().st_mode),
+                         0o700)
+        self.assertEqual(stat.S_IMODE(self.store.db_path.stat().st_mode), 0o600)
+        run_id = self.store.create_run("private data test")
+        artifact = self.store.add_artifact(run_id, "note.txt", "private",
+                                           "test")
+        workdir = self.store.sandbox_path(run_id, "private")
+        self.assertEqual(stat.S_IMODE(Path(artifact["path"]).parent.stat().st_mode),
+                         0o700)
+        self.assertEqual(stat.S_IMODE(workdir.stat().st_mode), 0o700)
+
+    def test_first_admin_setup_is_atomic_across_store_instances(self):
+        other_store = Store(self.tmp)
+        barrier = threading.Barrier(2)
+        outcomes = []
+
+        def create_first(store, email):
+            barrier.wait()
+            outcomes.append(store.create_first_admin_if_empty(
+                email, "Admin", "test-password-hash"))
+
+        threads = [
+            threading.Thread(target=create_first,
+                             args=(self.store, "first@example.com")),
+            threading.Thread(target=create_first,
+                             args=(other_store, "second@example.com")),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(sum(outcome is not None for outcome in outcomes), 1)
+        self.assertEqual(self.store.user_count(), 1)
+
+    def test_http_rejects_foreign_origin_and_non_json_bodies(self):
+        port = self._server()
+        status, headers, data = self._call(port, "GET", "/api/auth/me")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        body = {"email": "admin@example.com", "password": "admin-password-1"}
+        status, _, _ = self._call(
+            port, "POST", "/api/setup", body, origin="http://attacker.test")
+        self.assertEqual(status, 403)
+        status, _, data = self._call(
+            port, "POST", "/api/setup", body, content_type="text/plain")
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"], "invalid request")
+        status, _, data = self._call(port, "POST", "/api/setup", [])
+        self.assertEqual(status, 400)
+        status, headers, _ = self._call(
+            port, "POST", "/api/setup", body,
+            origin=f"http://127.0.0.1:{port}")
+        self.assertEqual(status, 201)
+        self.assertIn("team_session=", headers.get("Set-Cookie", ""))
+
+    def test_secure_cookie_and_login_rate_limit(self):
+        with mock.patch.dict(os.environ, {"TEAM_COOKIE_SECURE": "1"}):
+            port = self._server()
+            status, headers, _ = self._call(
+                port, "POST", "/api/setup",
+                {"email": "admin@example.com",
+                 "password": "admin-password-1", "name": "Admin"})
+            self.assertEqual(status, 201)
+            self.assertIn("Secure", headers.get("Set-Cookie", ""))
+            response = self.server_app.store.get_user_by_email("admin@example.com")
+            self.assertEqual(response["role"], "admin")
+            status, headers, _ = self._call(
+                port, "POST", "/api/login",
+                {"email": "admin@example.com", "password": "wrong-password"})
+            self.assertEqual(status, 401)
+            key = ("127.0.0.1", "admin@example.com")
+            for _ in range(4):
+                self.server_app.record_login_failure(key)
+            status, _, data = self._call(
+                port, "POST", "/api/login",
+                {"email": "admin@example.com", "password": "admin-password-1"})
+            self.assertEqual(status, 429)
+            self.assertGreater(data["retry_after_seconds"], 0)
 
     def test_setup_register_login_and_role_gating(self):
         port = self._server()
@@ -900,6 +1020,17 @@ class TestAccountsPlans(TeamTestCase):
         run = self.store.get_run(data["run_id"])
         self.assertEqual(run["user_id"], user_id)
         self.assertLessEqual(run["budget_tokens"], 200000)
+        # The API starts runs in a worker thread. Let it finish before the
+        # fixture removes its temporary SQLite database.
+        import time
+        deadline = time.monotonic() + 60
+        terminal = {"done", "failed", "cancelled", "needs_changes"}
+        while time.monotonic() < deadline:
+            run = self.store.get_run(data["run_id"])
+            if run and run["status"] in terminal:
+                break
+            time.sleep(0.05)
+        self.assertIn(run["status"], terminal)
         # Another user cannot see this run.
         status, headers, _ = self._call(
             port, "POST", "/api/register",
@@ -908,6 +1039,59 @@ class TestAccountsPlans(TeamTestCase):
         status, _, _ = self._call(
             port, "GET", f"/api/runs/{data['run_id']}", cookie=other_cookie)
         self.assertEqual(status, 404)
+
+    def test_concurrent_requests_reserve_quota_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+
+        port = self._server()
+        admin_cookie = self.setup_admin(port)
+        status, headers, data = self._call(
+            port, "POST", "/api/register",
+            {"email": "quota@example.com", "password": "user-password-1"})
+        self.assertEqual(status, 201)
+        user_cookie = headers["Set-Cookie"].split(";")[0]
+        user_id = data["user"]["id"]
+        status, _, _ = self._call(
+            port, "POST", f"/api/admin/users/{user_id}/plan",
+            {"plan_code": "gold"}, cookie=admin_cookie)
+        self.assertEqual(status, 200)
+        status, _, _ = self._call(
+            port, "POST", "/api/admin/plans/gold",
+            {"runs_per_month": 1}, cookie=admin_cookie)
+        self.assertEqual(status, 200)
+
+        # Both requests pass the preliminary read before the first worker
+        # creates its run row. The reservation must reject the second one.
+        start_goal = self.server_app.start_goal
+
+        def delayed_start_goal(*args, **kwargs):
+            time.sleep(0.2)
+            return start_goal(*args, **kwargs)
+
+        self.server_app.start_goal = delayed_start_goal
+        request = (port, "POST", "/api/runs",
+                   {"goal": "ابحث عن اتجاهات السوق",
+                    "ai_features": False})
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(self._call, *request, cookie=user_cookie)
+                       for _ in range(2)]
+            results = [future.result(timeout=30) for future in futures]
+        self.assertEqual(sorted(result[0] for result in results), [202, 403])
+        rejected = next(result[2] for result in results if result[0] == 403)
+        self.assertEqual(rejected["code"], "quota")
+        started = next(result[2] for result in results if result[0] == 202)
+        run_id = started["run_id"]
+
+        terminal = {"done", "failed", "cancelled", "needs_changes"}
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            run = self.store.get_run(run_id)
+            if run and run["status"] in terminal:
+                break
+            time.sleep(0.05)
+        self.assertIn(run["status"], terminal)
+        self.assertEqual(len(self.store.list_runs(user_id=user_id)), 1)
 
 
 
@@ -1006,6 +1190,54 @@ class TestIntegrations(TeamTestCase):
         return {"TEAM_MCP_SERVERS": json.dumps(config),
                 "TEAM_MCP_CONFIG": "", "TEAM_MCP_TIMEOUT_S": timeout,
                 "TEAM_AGENT_REACH_ENABLE": "0"}
+
+    def test_credential_named_mcp_secrets_are_redacted(self):
+        secret = "aws-credential-value-987"
+        config = MCPServerConfig("aws", {
+            "command": "unused", "env": {"AWS_CREDENTIALS": secret}})
+        self.assertIn(secret, config.secrets)
+        self.assertEqual(_redact(f"Tool returned {secret}", config.secrets),
+                         "Tool returned [redacted]")
+        self.assertEqual(_redact("AWS_CREDENTIALS=aws-credential-value",
+                         []),
+                         "AWS_CREDENTIALS=[redacted]")
+
+    def test_reference_fetch_pins_public_ip_and_rejects_redirects(self):
+        import socket
+        from team.websearch import WebSearchUnavailable, fetch_public_page
+
+        public_info = (socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                       ("93.184.216.34", 80))
+        response = mock.Mock(status=200)
+        response.read.return_value = (
+            b"<html><title>Example</title><body>public text</body></html>")
+        connection = mock.Mock()
+        connection.getresponse.return_value = response
+        with mock.patch("team.websearch.socket.getaddrinfo",
+                        return_value=[public_info]):
+            with mock.patch("team.websearch._PinnedHTTPConnection",
+                            return_value=connection) as factory:
+                page = fetch_public_page("http://example.org/reference")
+        self.assertEqual(page["title"], "Example")
+        self.assertEqual(page["text"], "Example public text")
+        self.assertEqual(factory.call_args.args[2], "93.184.216.34")
+
+        response.status = 302
+        with mock.patch("team.websearch.socket.getaddrinfo",
+                        return_value=[public_info]):
+            with mock.patch("team.websearch._PinnedHTTPConnection",
+                            return_value=connection):
+                with self.assertRaisesRegex(WebSearchUnavailable, "Redirects"):
+                    fetch_public_page("http://example.org/redirect")
+
+        private_info = (socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                        ("127.0.0.1", 80))
+        with mock.patch("team.websearch.socket.getaddrinfo",
+                        return_value=[private_info]):
+            with mock.patch("team.websearch._PinnedHTTPConnection") as factory:
+                with self.assertRaisesRegex(WebSearchUnavailable, "Private"):
+                    fetch_public_page("http://example.org/private")
+                factory.assert_not_called()
 
     def test_mcp_list_call_approval_timeout_error_and_no_secret(self):
         with mock.patch.dict(os.environ, self._mcp_env(timeout="1")):
