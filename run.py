@@ -31,7 +31,8 @@ def main():
     port = int(os.environ.get("TEAM_PORT", "8765"))
     server = serve(host, port, data_dir)
     print(f"Ten Agent Team control room: http://{host}:{port}")
-    print("Local bind by default. Set TEAM_ACCESS_TOKEN before exposing it.")
+    print("For remote access, terminate TLS at a trusted reverse proxy "
+          "and set TEAM_COOKIE_SECURE=1.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

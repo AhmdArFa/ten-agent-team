@@ -15,6 +15,16 @@ Stop with Ctrl+C. State survives in the data directory.
 - Model status: `curl http://127.0.0.1:8765/api/model`
 - First visit creates the admin account on the setup screen. Users then
   register on the free plan, and the admin assigns plans at `/admin`.
+- Bind to localhost for browser-based first-time setup. A non-loopback
+  bind is refused until both `TEAM_ADMIN_EMAIL` and `TEAM_ADMIN_PASSWORD`
+  create the first admin account. Keep the password in a private
+  environment file; do not commit it.
+- Before wider exposure, terminate HTTPS at a trusted reverse proxy and
+  set `TEAM_COOKIE_SECURE=1`. The app itself serves HTTP, not TLS.
+- Login attempts are throttled per source address and email in process
+  memory. Multi-process deployments need a shared rate limiter.
+- Run quotas reserve slots atomically within one app process. Multi-process
+  hosting needs a shared reservation store/coordinator.
 - Model provider: local Ollama is auto detected. Or set
   TEAM_MODEL_BASE_URL and TEAM_MODEL_NAME for any OpenAI compatible
   endpoint. Without a reachable model, labelled template mode is used.

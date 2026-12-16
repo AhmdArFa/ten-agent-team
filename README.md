@@ -55,6 +55,12 @@ Optional Docker:
 docker compose up --build
 ```
 
+Before the first Docker launch, copy `.env.example` to `.env` and set
+`TEAM_ADMIN_EMAIL` and a strong `TEAM_ADMIN_PASSWORD`. Docker binds inside
+the container; the published host port is loopback-only by default. For
+remote access, also configure a trusted TLS reverse proxy and set
+`TEAM_COOKIE_SECURE=1`.
+
 ## Product overview
 
 Who it is for: an operator who wants to sell or run an AI agent team as a
@@ -293,8 +299,9 @@ stored in the database, logs, or artifacts. API keys are never printed.
 | `TEAM_HOST` | `127.0.0.1` | Bind address. Local by default. |
 | `TEAM_PORT` | `8765` | HTTP port. |
 | `TEAM_DATA_DIR` | `data` | SQLite database, artifacts, and sandboxes. |
-| `TEAM_ADMIN_EMAIL` | empty | First admin email, used only when no account exists. |
-| `TEAM_ADMIN_PASSWORD` | empty | First admin password, used only when no account exists. |
+| `TEAM_ADMIN_EMAIL` | empty | First admin email. Required with a password before a non-loopback first launch. |
+| `TEAM_ADMIN_PASSWORD` | empty | First admin password; keep it in a private environment file. |
+| `TEAM_COOKIE_SECURE` | empty | Set to `1` when HTTPS terminates at a trusted reverse proxy. |
 | `TEAM_ACCESS_TOKEN` | empty | Legacy operator token. If set, an `X-Team-Token` header acts as admin. |
 | `TEAM_MODEL_BASE_URL` | empty | OpenAI compatible base URL. Takes priority when set with a model name. |
 | `TEAM_MODEL_API_KEY` | empty | API key for the model endpoint. Never logged. |
@@ -611,8 +618,16 @@ Artifacts: `design_brief.md`, `blind_review.json`,
   Session tokens are random and stored hashed. Users see only their own
   runs and artifacts, admin routes reject normal users, and the admin
   overview carries metadata and totals, not passwords or private content.
-- The server binds to localhost by default. Put it behind your own
-  reverse proxy and TLS before any wider exposure.
+- The server binds to localhost by default and refuses a non-loopback
+  first launch until an admin is configured through environment variables.
+  Configure a reverse proxy with TLS before wider exposure and set
+  `TEAM_COOKIE_SECURE=1`. Login attempts are throttled in memory per
+  source address and email; this is not a shared limiter for multi-process
+  hosting. Run-quota reservations are also process-local; use a shared
+  coordinator/store before scaling across multiple app processes.
+- State-changing browser requests require JSON and a same-origin `Origin`
+  when the browser sends one. Local database, artifact, and sandbox paths
+  use private POSIX permissions when available.
 - No demo mode, no demo route, no sample accounts, and no card data
   anywhere. Test fixtures live in `fixtures/` and `tests/` only, and the
   acceptance demo uses the Darna specialty coffee product and is
@@ -731,7 +746,9 @@ coffee, 250g at EGP 349, and verifies, with checks printed as JSON:
 
 - This is a working product build, not a hardened multi tenant platform.
   Accounts are local to one SQLite database, with no email verification,
-  password reset, or two factor authentication yet.
+  password reset, or two factor authentication yet. Login throttling is
+  process-local and does not replace a shared production rate limiter.
+  Run-quota reservations are process-local as well.
 - No real payment processing. Plan prices are editable placeholders,
   upgrades are requested in the product and activated by the admin, and
   the admin revenue figure is an estimate from prices and active users.
