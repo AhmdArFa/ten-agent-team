@@ -35,6 +35,9 @@ LOGIN_FAILURE_LIMIT = 5
 LOGIN_WINDOW_SECONDS = 15 * 60
 LOGIN_LOCK_SECONDS = 15 * 60
 LOGIN_TRACKED_KEYS = 10_000
+REGISTER_ATTEMPT_LIMIT = 5
+REGISTER_WINDOW_SECONDS = 15 * 60
+REGISTER_TRACKED_IPS = 10_000
 
 
 class App:
@@ -47,6 +50,8 @@ class App:
             "TEAM_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes")
         self._login_lock = threading.Lock()
         self._login_failures: dict = {}
+        self._registration_lock = threading.Lock()
+        self._registration_attempts: dict[str, dict] = {}
         self._quota_lock = threading.Lock()
         self._quota_pending: dict[str, int] = {}
         self._bootstrap_admin()
@@ -89,6 +94,35 @@ class App:
     def clear_login_failures(self, key: tuple[str, str]):
         with self._login_lock:
             self._login_failures.pop(key, None)
+
+    def reserve_registration_attempt(self, source_address: str) -> int:
+        """Reserve a signup slot; limits are bounded and process-local."""
+        now = time.monotonic()
+        with self._registration_lock:
+            entry = self._registration_attempts.get(source_address)
+            if entry and now - entry["window_start"] < REGISTER_WINDOW_SECONDS:
+                if entry["attempts"] >= REGISTER_ATTEMPT_LIMIT:
+                    remaining = REGISTER_WINDOW_SECONDS - (
+                        now - entry["window_start"])
+                    return max(1, int(remaining + 0.999))
+                entry["attempts"] += 1
+                return 0
+
+            if (source_address not in self._registration_attempts and
+                    len(self._registration_attempts) >= REGISTER_TRACKED_IPS):
+                expired = [address for address, item
+                           in self._registration_attempts.items()
+                           if now - item["window_start"] >=
+                           REGISTER_WINDOW_SECONDS]
+                for address in expired:
+                    del self._registration_attempts[address]
+                while len(self._registration_attempts) >= REGISTER_TRACKED_IPS:
+                    del self._registration_attempts[
+                        next(iter(self._registration_attempts))]
+
+            self._registration_attempts[source_address] = {
+                "attempts": 1, "window_start": now}
+            return 0
 
     def reserve_run_quota(self, user_id: str, plan: dict,
                           routed_agents: list, plans: list) -> dict:
@@ -232,7 +266,8 @@ def make_handler(app: App):
 
         def _send(self, code: int, body: bytes, content_type: str,
                   disposition: str | None = None,
-                  cookie: str | None = None):
+                  cookie: str | None = None,
+                  extra_headers: dict[str, str] | None = None):
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
@@ -251,6 +286,8 @@ def make_handler(app: App):
                 self.send_header("Content-Disposition", disposition)
             if cookie:
                 self.send_header("Set-Cookie", cookie)
+            for name, value in (extra_headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -293,9 +330,11 @@ def make_handler(app: App):
                 f"filename*=UTF-8''{quote(filename)}")
             self._send(200, Path(art["path"]).read_bytes(), ctype, disposition)
 
-        def _json(self, code: int, data):
+        def _json(self, code: int, data,
+                  extra_headers: dict[str, str] | None = None):
             self._send(code, json.dumps(data, ensure_ascii=False).encode("utf-8"),
-                       "application/json; charset=utf-8")
+                       "application/json; charset=utf-8",
+                       extra_headers=extra_headers)
 
         def _body(self) -> dict:
             content_type = self.headers.get("Content-Type", "")
@@ -527,6 +566,10 @@ def make_handler(app: App):
                     return
                 email, password, name = creds
                 if path == "/api/setup":
+                    if store.user_count() > 0:
+                        self._json(409, {"error": "setup already done",
+                                         "error_ar": "الإعداد اتعمل قبل كده."})
+                        return
                     user = store.create_first_admin_if_empty(
                         email, name or "Admin", hash_password(password))
                     if not user:
@@ -538,6 +581,15 @@ def make_handler(app: App):
                         self._json(409, {
                             "error": "setup required first",
                             "error_ar": "لازم إعداد حساب الإدارة الأول."})
+                        return
+                    retry_after = app.reserve_registration_attempt(
+                        self.client_address[0])
+                    if retry_after:
+                        self._json(429, {
+                            "error": "too many registration attempts",
+                            "error_ar": "محاولات التسجيل كتير. حاول بعد شوية.",
+                            "retry_after_seconds": retry_after},
+                            extra_headers={"Retry-After": str(retry_after)})
                         return
                     if store.get_user_by_email(email):
                         self._json(409, {"error": "email already registered",

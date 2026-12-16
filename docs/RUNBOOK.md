@@ -21,8 +21,12 @@ Stop with Ctrl+C. State survives in the data directory.
   environment file; do not commit it.
 - Before wider exposure, terminate HTTPS at a trusted reverse proxy and
   set `TEAM_COOKIE_SECURE=1`. The app itself serves HTTP, not TLS.
-- Login attempts are throttled per source address and email in process
-  memory. Multi-process deployments need a shared rate limiter.
+- Login attempts are throttled per source address and email, and public
+  registration allows up to five attempts per source address every 15 minutes.
+  Both limits use process memory; multi-process deployments need a shared
+  rate limiter. The app uses the socket peer address and ignores forwarded-IP
+  headers; if all clients arrive through one reverse proxy, configure a
+  trusted per-client limit at that proxy.
 - Run quotas reserve slots atomically within one app process. Multi-process
   hosting needs a shared reservation store/coordinator.
 - Model provider: local Ollama is auto detected. Or set

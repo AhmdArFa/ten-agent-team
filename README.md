@@ -622,9 +622,12 @@ Artifacts: `design_brief.md`, `blind_review.json`,
   first launch until an admin is configured through environment variables.
   Configure a reverse proxy with TLS before wider exposure and set
   `TEAM_COOKIE_SECURE=1`. Login attempts are throttled in memory per
-  source address and email; this is not a shared limiter for multi-process
-  hosting. Run-quota reservations are also process-local; use a shared
-  coordinator/store before scaling across multiple app processes.
+  source address and email; registration is limited to five attempts per
+  source address every 15 minutes. Both limits are process-local, not shared
+  across multiple app processes. The app uses the socket peer address and
+  ignores forwarded-IP headers; place a trusted per-client limit at a reverse
+  proxy if it hides client addresses. Run-quota reservations are also
+  process-local; use shared coordination before scaling across processes.
 - State-changing browser requests require JSON and a same-origin `Origin`
   when the browser sends one. Local database, artifact, and sandbox paths
   use private POSIX permissions when available.
@@ -746,9 +749,9 @@ coffee, 250g at EGP 349, and verifies, with checks printed as JSON:
 
 - This is a working product build, not a hardened multi tenant platform.
   Accounts are local to one SQLite database, with no email verification,
-  password reset, or two factor authentication yet. Login throttling is
-  process-local and does not replace a shared production rate limiter.
-  Run-quota reservations are process-local as well.
+  password reset, or two factor authentication yet. Login and registration
+  throttling are process-local and do not replace a shared production rate
+  limiter. Run-quota reservations are process-local as well.
 - No real payment processing. Plan prices are editable placeholders,
   upgrades are requested in the product and activated by the admin, and
   the admin revenue figure is an estimate from prices and active users.

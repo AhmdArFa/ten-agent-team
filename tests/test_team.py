@@ -931,6 +931,79 @@ class TestAccountsPlans(TeamTestCase):
             self.assertEqual(status, 429)
             self.assertGreater(data["retry_after_seconds"], 0)
 
+    def test_registration_rate_limit_prevents_extra_account_and_session(self):
+        import team.server as server_module
+
+        port = self._server()
+        self.setup_admin(port)
+        with mock.patch("team.server.REGISTER_ATTEMPT_LIMIT", 2):
+            for number in range(2):
+                status, _, _ = self._call(
+                    port, "POST", "/api/register",
+                    {"email": f"signup{number}@example.com",
+                     "password": "user-password-1"})
+                self.assertEqual(status, 201)
+
+            users_before = self.server_app.store.user_count()
+            with self.server_app.store._conn() as conn:
+                sessions_before = conn.execute(
+                    "SELECT COUNT(*) FROM sessions").fetchone()[0]
+            status, headers, data = self._call(
+                port, "POST", "/api/register",
+                {"email": "blocked@example.com",
+                 "password": "user-password-1"})
+            self.assertEqual(status, 429)
+            self.assertGreater(data["retry_after_seconds"], 0)
+            self.assertEqual(
+                headers.get("Retry-After"), str(data["retry_after_seconds"]))
+            self.assertEqual(self.server_app.store.user_count(), users_before)
+            self.assertIsNone(
+                self.server_app.store.get_user_by_email("blocked@example.com"))
+            with self.server_app.store._conn() as conn:
+                self.assertEqual(conn.execute(
+                    "SELECT COUNT(*) FROM sessions").fetchone()[0],
+                    sessions_before)
+
+            self.server_app._registration_attempts["127.0.0.1"][
+                "window_start"] -= server_module.REGISTER_WINDOW_SECONDS
+            status, _, _ = self._call(
+                port, "POST", "/api/register",
+                {"email": "after-window@example.com",
+                 "password": "user-password-1"})
+            self.assertEqual(status, 201)
+
+    def test_registration_limiter_is_atomic_and_bounded(self):
+        port = self._server()
+        app = self.server_app
+        limit = 3
+        workers = 24
+        barrier = threading.Barrier(workers)
+        results = []
+        result_lock = threading.Lock()
+
+        def reserve():
+            barrier.wait()
+            retry_after = app.reserve_registration_attempt("192.0.2.10")
+            with result_lock:
+                results.append(retry_after)
+
+        with mock.patch("team.server.REGISTER_ATTEMPT_LIMIT", limit), \
+                mock.patch("team.server.REGISTER_TRACKED_IPS", 2):
+            threads = [threading.Thread(target=reserve)
+                       for _ in range(workers)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5)
+            self.assertTrue(all(not thread.is_alive() for thread in threads))
+            self.assertEqual(results.count(0), limit)
+            self.assertEqual(sum(value > 0 for value in results),
+                             workers - limit)
+
+            app.reserve_registration_attempt("192.0.2.11")
+            app.reserve_registration_attempt("192.0.2.12")
+            self.assertLessEqual(len(app._registration_attempts), 2)
+
     def test_setup_register_login_and_role_gating(self):
         port = self._server()
         # Unauthenticated API is blocked, setup is needed first.
@@ -940,9 +1013,11 @@ class TestAccountsPlans(TeamTestCase):
         self.assertTrue(data["setup_needed"])
         admin_cookie = self.setup_admin(port)
         # Setup cannot run twice.
-        status, _, _ = self._call(
-            port, "POST", "/api/setup",
-            {"email": "x@example.com", "password": "password-123"})
+        with mock.patch("team.server.hash_password",
+                        side_effect=AssertionError("must not hash")):
+            status, _, _ = self._call(
+                port, "POST", "/api/setup",
+                {"email": "x@example.com", "password": "password-123"})
         self.assertEqual(status, 409)
         # Register a normal user on the free plan.
         status, headers, data = self._call(
